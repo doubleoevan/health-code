@@ -58,6 +58,8 @@ test("a cleanup request during a sweep runs one more sweep that reopens paid wor
 	await Bun.sleep(1)
 	expect(inventories.length).toBe(2)
 	expect(sweeps.isInventoryHealthy).toBe(false)
+
+	// check that the second inventory restores a healthy inventory
 	inventories[1]?.resolve(0)
 	await firstSweep
 	expect(sweeps.isInventoryHealthy).toBe(true)
@@ -74,6 +76,8 @@ test("a failed interruption of the previous process's builds is retried once and
 			throw new Error("database is locked")
 		}
 	}
+
+	// sweep with a replay source that recovers nothing
 	const source = { ...createReplaySource(async () => {}), recover: async (): Promise<number> => 0 }
 	const sweeps = new SandboxSweeps({ store, source, readLifecycle: () => 1, onInventoryChecked: () => {} })
 
