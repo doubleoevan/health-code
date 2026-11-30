@@ -6,7 +6,7 @@ import { InspectionError, type Operation } from "../contracts.ts"
 import { builtInLimits } from "../limitSettings.ts"
 import { credentialProbePrompt } from "../readPrompt.ts"
 import { confirmNetworkPolicy, registryHosts } from "./networkPolicy.ts"
-import { checked, providerRequest, type Runtime, remainingOperation } from "./requestRuntime.ts"
+import { providerRequest, type Runtime, remainingOperation, runRequiredCommand } from "./requestRuntime.ts"
 import { maxModelReplyBytes } from "./sendSandboxModelRequest.ts"
 import { credentialTarget, setCredentialBinding } from "./setCredentialBinding.ts"
 
@@ -190,7 +190,7 @@ export async function openCredentialSession(options: Options): Promise<Credentia
 	}
 	try {
 		// All repository processes belong to completed PID namespaces before enabling inference egress.
-		await checked(runtime, ["sh", "-c", "pgrep -u 65534 >/dev/null; test $? -eq 1"], remaining())
+		await runRequiredCommand(runtime, ["sh", "-c", "pgrep -u 65534 >/dev/null; test $? -eq 1"], remaining())
 		await policy([...registryHosts, target.hostname], remaining())
 		await awaitGateway(remaining(), false)
 

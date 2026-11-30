@@ -9,24 +9,24 @@ export class RepositoryRuntime {
 	constructor(
 		private readonly context: InspectionContext,
 		private readonly repositoryUrl: string,
-		private readonly engine?: ModelInspection,
+		private readonly modelInspection?: ModelInspection,
 	) {}
 
 	async open(
 		revision?: string,
 		label = "Create sandbox",
 	): Promise<{ sandbox: Sandbox; repository: InspectionReport["repository"] }> {
-		const { context, engine, repositoryUrl } = this
+		const { context, modelInspection, repositoryUrl } = this
 		const { sandboxProvider: provider } = context.options
 		const sandbox = await context.step("setup", label, async (config) => {
 			// reserve the sandbox identity before awaiting allocation
 			this.allocation = { id: `health-code-${context.id}` }
-			const lifetime = engine?.meter.start(
+			const lifetime = modelInspection?.meter.start(
 				"repository",
 				this.allocation.id,
 				(ms) => provider.estimateMaxCost(ms),
 				provider.estimateMaxCost(
-					Math.max(0, context.end - Date.now()) + (engine?.modelRequestSandbox ? context.cleanupMs : 0),
+					Math.max(0, context.end - Date.now()) + (modelInspection?.modelRequestSandbox ? context.cleanupMs : 0),
 				),
 			)
 			const created = await provider.createSandbox(this.allocation.id, config)
@@ -45,7 +45,7 @@ export class RepositoryRuntime {
 			type: "sandbox.event",
 			sandboxId: sandbox.id,
 			action: "credentials-withheld",
-			...(engine && { storedModelKeyCount: engine.storedModelKeyCount }),
+			...(modelInspection && { storedModelKeyCount: modelInspection.storedModelKeyCount }),
 		})
 		const commit = await context.step("setup", "Prepare inspected checkout", (config) =>
 			provider.prepareRepository(sandbox, repositoryUrl, { ...config, revision }),
@@ -67,7 +67,7 @@ export class RepositoryRuntime {
 	}
 
 	async replace(): Promise<boolean> {
-		const { context, engine, allocation } = this
+		const { context, modelInspection, allocation } = this
 		const provider = context.options.sandboxProvider
 		if (!allocation || context.operation("setup").timeoutMs <= 0) {
 			return false
@@ -76,13 +76,13 @@ export class RepositoryRuntime {
 		// Confirm deletion before reusing the inspection's runtime name.
 		await context.step("setup", "Delete unavailable sandbox", (op) => provider.destroySandbox(allocation, op))
 		this.allocation = undefined
-		engine?.meter.deleted(allocation.id)
+		modelInspection?.meter.deleted(allocation.id)
 		await context.emit({ type: "sandbox.event", sandboxId: allocation.id, action: "deleted" })
 
 		// Reserve the independently rounded replacement charge inside the remaining budget.
 		const remaining = context.end - Date.now()
 		const quote = provider.estimateMaxCost(
-			Math.max(0, remaining) + (engine?.modelRequestSandbox ? context.cleanupMs : 0),
+			Math.max(0, remaining) + (modelInspection?.modelRequestSandbox ? context.cleanupMs : 0),
 		)
 
 		// Include the first allocation even for inspections without model roles.
@@ -93,13 +93,16 @@ export class RepositoryRuntime {
 		}
 
 		// Preserve all earlier model reservations when admitting a second runtime.
-		if (engine) {
+		if (modelInspection) {
 			const micros = Math.ceil(quote * 1e6)
-			const available = engine.ledger.remainingMicros + engine.repositoryReservationMicros - Math.ceil(spent * 1e6)
+			const available =
+				modelInspection.ledger.remainingMicros + modelInspection.repositoryReservationMicros - Math.ceil(spent * 1e6)
 			if (micros > available) {
 				return false
 			}
-			engine.ledger.remainingMicros = available - micros
+
+			// take the replacement's reservation from the shared ledger
+			modelInspection.ledger.remainingMicros = available - micros
 		}
 
 		// Restart only the stage clocks after reserving the replacement.

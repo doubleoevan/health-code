@@ -14,7 +14,7 @@ import {
 import { ModelInspection } from "../src/inspection/inspectModels.ts"
 import { RuntimeMeter } from "../src/inspection/meterRuntimes.ts"
 import { requestHostModel } from "../src/inspection/requestHostModel.ts"
-import { type Ledger, paidRequest } from "../src/models/modelBudget.ts"
+import { type ModelSpendLedger, paidRequest } from "../src/models/modelBudget.ts"
 import { ModelRequestSandboxAllocation } from "../src/models/modelRequestSandbox.ts"
 import type { Runtime } from "../src/sandbox/requestRuntime.ts"
 import { confirmGateway, sendSandboxModelRequest } from "../src/sandbox/sendSandboxModelRequest.ts"
@@ -85,7 +85,7 @@ test("one opening is shared and unaffordable or expired work creates no model re
 	const provider = createFakeSandboxProvider({ commit: "", commands: [], modelRequestSandbox: { usdPerMinute: 0.02 } })
 	const modelRequestSandbox = new ModelRequestSandboxAllocation(provider.modelRequestSandbox)
 	const context = new InspectionContext({ repositoryUrl, sandboxProvider: provider, limits: { maxDurationMs: 120000 } })
-	const ledger: Ledger = { end: context.end, remainingMicros: 40000, usage: [] }
+	const ledger: ModelSpendLedger = { end: context.end, remainingMicros: 40000, usage: [] }
 	const starting = { context, ledger, requestMicros: 1, allocated: () => {}, start: async () => {}, route }
 	await assert.rejects(modelRequestSandbox.ready(starting), /budget/)
 	assert.deepEqual(provider.modelRequestSandboxEvents, [])
@@ -131,7 +131,7 @@ test("model request sandbox calls receive five minutes or the shorter inspection
 		[400000, 300000],
 		[18000, 18000],
 	] as const) {
-		const ledger: Ledger = { end: Date.now() + timeLeft, remainingMicros: 100000, usage: [] }
+		const ledger: ModelSpendLedger = { end: Date.now() + timeLeft, remainingMicros: 100000, usage: [] }
 		await paidRequest({
 			ledger,
 			execution: "modelRequestSandbox",
@@ -290,8 +290,8 @@ test("local and model request sandbox requests use equivalent fenced evidence, v
 	}
 	const context = new InspectionContext({ repositoryUrl, sandboxProvider: provider, prompts })
 	assert.deepEqual(
-		await requestHostModel({ engine: caller, role: "featureMatch", evidence, context }),
-		await requestHostModel({ engine: modelRequestSandbox, role: "featureMatch", evidence, context }),
+		await requestHostModel({ modelInspection: caller, role: "featureMatch", evidence, context }),
+		await requestHostModel({ modelInspection: modelRequestSandbox, role: "featureMatch", evidence, context }),
 	)
 	const localPrompt = localPrompts[0] ?? ""
 	const remotePrompt = provider.modelRequestSandboxEvents.find((event) => event.request)?.request?.prompt ?? ""
@@ -311,7 +311,7 @@ test("local and model request sandbox requests use equivalent fenced evidence, v
 	// keep the first release notes and recorded usage inside the route's input bound
 	const notes = Array.from({ length: 40 }, (_, index) => ({ source: `note-${index}`, text: "x".repeat(4000) }))
 	const usage = ["import from 'widget'"]
-	await requestHostModel({ engine: caller, role: "featureMatch", evidence: { notes, usage }, context })
+	await requestHostModel({ modelInspection: caller, role: "featureMatch", evidence: { notes, usage }, context })
 
 	// compare the omitted and retained evidence
 	const fittedPrompt = localPrompts.at(-1) ?? ""

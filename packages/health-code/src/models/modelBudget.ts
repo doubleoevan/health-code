@@ -24,7 +24,7 @@ const roleLimits = {
 	featureAdoption: { maxTurns: limitSettings.adoptionTurns.defaultValue, time: "adoptionTime", cost: "adoptionCost" },
 } as const
 
-export function cap(value: number | undefined, maximum: number): number {
+export function toModelLimit(value: number | undefined, maximum: number): number {
 	// reject non-finite and negative model limits
 	if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
 		throw new InspectionError("invalid-limits", "Invalid model limit")
@@ -37,7 +37,7 @@ export function agentLimits(role: AgentRole, limits: InspectionOptionsV2["limits
 	const overrides = limits?.agent?.[role]
 	const { maxTurns, time, cost } = roleLimits[role]
 	return {
-		maxTurns: Math.floor(cap(overrides?.maxTurns, maxTurns)),
+		maxTurns: Math.floor(toModelLimit(overrides?.maxTurns, maxTurns)),
 		maxCostUsd: toLimit(cost, overrides?.maxCostUsd),
 		maxDurationMs: toLimit(time, overrides?.maxDurationMs),
 	}
@@ -50,11 +50,11 @@ export function attemptBudget(role: AgentRole, limits: InspectionOptionsV2["limi
 }
 
 type AttemptBudget = { turns: number; remainingMicros: number; end: number }
-export type Ledger = { remainingMicros: number; end: number; usage: ModelUsage[]; onUsage?: () => void }
+export type ModelSpendLedger = { remainingMicros: number; end: number; usage: ModelUsage[]; onUsage?: () => void }
 
 // describe a priced request and its applicable budgets
 type Request = {
-	ledger: Ledger
+	ledger: ModelSpendLedger
 	context?: InspectionContext
 	execution?: "modelRequestSandbox"
 	verification?: boolean
@@ -129,7 +129,7 @@ export async function paidRequest(request: Request): Promise<string> {
 }
 
 // tell the caller what the Inspection has spent and reserved. a failing callback leaves the Inspection running
-function reportUsage(ledger: Ledger): void {
+function reportUsage(ledger: ModelSpendLedger): void {
 	try {
 		ledger.onUsage?.()
 	} catch {

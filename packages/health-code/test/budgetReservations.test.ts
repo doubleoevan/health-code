@@ -6,7 +6,7 @@ import { createFakeSandboxProvider, InspectionError, readLimitValues, readModelL
 import { builtInLimits } from "../src/limitSettings.ts"
 import {
 	attemptBudget,
-	type Ledger,
+	type ModelSpendLedger,
 	paidRequest,
 	requestOverheadBytes,
 	reserveCost,
@@ -18,7 +18,7 @@ test("budget admission considers turns, elapsed time, cancellation and both cost
 	const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, maxInputTokens: 4096 }
 	const reply: ModelReply = { modelId: "fixture", text: "ok", inputTokens: 10, outputTokens: 3 }
 	let calls = 0
-	const ledger: Ledger = { end: Date.now() + 60000, remainingMicros: 4000, usage: [] }
+	const ledger: ModelSpendLedger = { end: Date.now() + 60000, remainingMicros: 4000, usage: [] }
 	const role = attemptBudget("repair", { agent: { repair: { maxTurns: 2, maxCostUsd: 0.003, maxDurationMs: 30000 } } })
 	const request = {
 		ledger,
@@ -106,7 +106,7 @@ test("a full adoption turn at the site's defaults fits inside the site's $5 adop
 	for (const modelId of ["claude-opus-5-5", "fixture-model"]) {
 		const pricing = readModelLimits({}, "featureAdoption", modelId)
 		const attempt = attemptBudget("featureAdoption", { agent: { featureAdoption: { maxCostUsd: siteAdoptionCost } } })
-		const ledger: Ledger = { end: Date.now() + 60000, remainingMicros: 25e6, usage: [] }
+		const ledger: ModelSpendLedger = { end: Date.now() + 60000, remainingMicros: 25e6, usage: [] }
 		const reply: ModelReply = { modelId, text: "ok", inputTokens: 10, outputTokens: 3 }
 		await paidRequest({
 			ledger,
@@ -148,7 +148,7 @@ test("each role's turn reserves at its own price", () => {
 test("a model call's reservation is reported before the call returns", async () => {
 	const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, maxInputTokens: 4096 }
 	const reported: (number | undefined)[] = []
-	const ledger: Ledger = {
+	const ledger: ModelSpendLedger = {
 		remainingMicros: 15e6,
 		end: Date.now() + 60000,
 		usage: [],

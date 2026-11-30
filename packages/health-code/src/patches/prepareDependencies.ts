@@ -6,11 +6,11 @@ import { bumpManifest, toManifestPath } from "./bumpManifest.ts"
 import { formatManifest } from "./formatManifest.ts"
 import type { decision } from "./proposeEdits.ts"
 import {
+	type CandidateCommits,
 	cleanInstall,
 	type PatchEvidence,
 	recordCommit,
 	requireBaseline,
-	type State,
 	trackedLockfile,
 	verifyLifecycleHooks,
 	verifyManifest,
@@ -33,7 +33,7 @@ export async function prepareDependencies({
 	edit,
 	match,
 }: {
-	state: State
+	state: CandidateCommits
 	evidence: PatchEvidence
 	edit: z.infer<typeof decision>
 	match?: CodeFeatureMatch
@@ -78,7 +78,7 @@ function isDeclared(evidence: PatchEvidence, name: string): boolean {
 // upgrade dependencies that must move together in one verified commit
 async function upgradeLinkedDependencies(
 	evidence: PatchEvidence,
-	state: State,
+	state: CandidateCommits,
 	requested: DependencyRequest[],
 ): Promise<void> {
 	const changes = requested.filter(
@@ -176,7 +176,11 @@ async function refreshDependencies(evidence: PatchEvidence, label: string): Prom
 	verifyLifecycleHooks(baselinePatchVerificationInputs.lifecycleHookSignatures, await adapter.data(["lifecycle"]))
 }
 
-async function addDependency(evidence: PatchEvidence, state: State, dependency: DependencyRequest): Promise<void> {
+async function addDependency(
+	evidence: PatchEvidence,
+	state: CandidateCommits,
+	dependency: DependencyRequest,
+): Promise<void> {
 	if (state.dependencies.some((entry) => entry.name === dependency.name && entry.version === dependency.version)) {
 		return
 	}
@@ -204,7 +208,7 @@ async function addDependency(evidence: PatchEvidence, state: State, dependency: 
 	state.dependencies.push({ ...dependency, commit })
 }
 
-async function removeDependency(evidence: PatchEvidence, state: State, name: string): Promise<void> {
+async function removeDependency(evidence: PatchEvidence, state: CandidateCommits, name: string): Promise<void> {
 	const file = "package.json"
 
 	// remove dependencies from the committed manifest

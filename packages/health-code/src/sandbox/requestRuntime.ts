@@ -3,7 +3,7 @@ import { checkOperation } from "../boundOperation.ts"
 import { type CommandResult, InspectionError, type Operation, SandboxUnavailableError } from "../contracts.ts"
 import { redactSecrets } from "../redactSecrets.ts"
 export type Runtime = Awaited<ReturnType<Runta["runtimes"]["create"]>>
-export function translate(error: unknown): Error {
+export function toProviderError(error: unknown): Error {
 	if (error instanceof InspectionError) {
 		return error
 	}
@@ -24,7 +24,7 @@ export async function providerRequest<T>(request: Promise<T>): Promise<T> {
 	try {
 		return await request
 	} catch (error) {
-		throw translate(error)
+		throw toProviderError(error)
 	}
 }
 
@@ -43,7 +43,7 @@ export function remainingOperation(options: Operation): () => Operation {
 	}
 }
 
-export async function exec(
+export async function runCommand(
 	runtime: Runtime,
 	argv: string[],
 	options: Operation,
@@ -68,7 +68,7 @@ export async function exec(
 				stderrTruncated: false,
 			}
 		}
-		throw translate(error)
+		throw toProviderError(error)
 	}
 	return {
 		exitCode: result.exitCode,
@@ -79,13 +79,13 @@ export async function exec(
 		stderrTruncated: result.stderrTruncated,
 	}
 }
-export async function checked(
+export async function runRequiredCommand(
 	runtime: Runtime,
 	argv: string[],
 	options: Operation,
 	output: { isFullOutputRequired?: boolean; maxBytes?: number } = {},
 ): Promise<string> {
-	const result = await exec(runtime, argv, options, output.maxBytes)
+	const result = await runCommand(runtime, argv, options, output.maxBytes)
 	if (result.stdoutTruncated && output.isFullOutputRequired) {
 		throw new InspectionError("output-limit", "Project file exceeds the read limit")
 	}

@@ -1,6 +1,6 @@
 import { z } from "zod"
 import type { CheckResult, CommandResult } from "../contracts.ts"
-import { untested } from "./confirmCheck.ts"
+import { toUntestedResult } from "./confirmCheck.ts"
 
 // the Guest's reading of the runner's structured report
 const testReport = z.object({
@@ -22,13 +22,13 @@ export function toTestCheck(options: {
 
 	// keep the evidence untested when the report command failed or its output was cut
 	if (reportResult.exitCode || reportResult.stdoutTruncated) {
-		return untested("incomplete-test-report", result.evidence)
+		return toUntestedResult("incomplete-test-report", result.evidence)
 	}
 	try {
 		// validate the runner's reported coverage
 		const report = testReport.parse(JSON.parse(reportResult.stdout))
 		if (!report.complete) {
-			return untested("incomplete-test-report", result.evidence)
+			return toUntestedResult("incomplete-test-report", result.evidence)
 		}
 		if (includeTestInventory && report.granularity === "exit") {
 			result.inventoryUnavailable = "Test command reports only an exit status"
@@ -39,11 +39,11 @@ export function toTestCheck(options: {
 			return { status: "failed", evidence: result.evidence, failingTests: report.failures }
 		}
 		if (result.status === "failed" && report.granularity === "case") {
-			return untested("unidentified-test-failure", result.evidence)
+			return toUntestedResult("unidentified-test-failure", result.evidence)
 		}
 		return result
 	} catch {
 		// classify malformed reports as untested
-		return untested("invalid-test-report", result.evidence)
+		return toUntestedResult("invalid-test-report", result.evidence)
 	}
 }

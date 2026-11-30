@@ -12,12 +12,12 @@ import { bumpManifest, toManifestPath } from "./bumpManifest.ts"
 import { formatManifest } from "./formatManifest.ts"
 import { toAttemptLimitError } from "./toAttemptLimitError.ts"
 import {
+	type CandidateCommits,
 	cleanInstall,
 	NewTestFailureError,
 	type PatchEvidence,
 	recordCommit,
 	requireBaseline,
-	type State,
 	trackedLockfile,
 	verifyManifest,
 	verifyTree,
@@ -25,7 +25,7 @@ import {
 } from "./verifyCandidate.ts"
 
 export async function evaluatePatch(
-	engine: ModelInspection,
+	modelInspection: ModelInspection,
 	evidence: PatchEvidence,
 	match?: CodeFeatureMatch,
 ): Promise<void> {
@@ -45,7 +45,7 @@ export async function evaluatePatch(
 		if (!parent) {
 			throw new Error("Feature patch requires a verified upgrade")
 		}
-		const state: State = {
+		const state: CandidateCommits = {
 			base: parent,
 			tip: parent,
 			commits: [],
@@ -67,7 +67,7 @@ export async function evaluatePatch(
 		// invoke an agent only for a confirmed failure or adoption
 		if (confirmed || match) {
 			attemptStart = Date.now()
-			await attemptUpgrade(engine, evidence, state, match)
+			await attemptUpgrade(modelInspection, evidence, state, match)
 		}
 
 		// give the Final patch check its own window
@@ -96,7 +96,7 @@ export async function evaluatePatch(
 		}
 
 		// clear attempt state before evaluating another upgrade
-		engine.attempt = undefined
+		modelInspection.attempt = undefined
 		evidence.context.attemptEnd = undefined
 	}
 }
@@ -109,7 +109,7 @@ function acceptPatch({
 	patch,
 }: {
 	report: PatchEvidence["report"]
-	state: State
+	state: CandidateCommits
 	confirmed: boolean
 	match?: CodeFeatureMatch
 	patch: Patch
@@ -133,7 +133,11 @@ function toPatchSizeError(maxPatchBytes: number): Error {
 	return new Error(`The tested patch is larger than ${size}. Raise limits.maxPatchBytes to export it.`)
 }
 
-async function preparePatch(evidence: PatchEvidence, state: State, match?: CodeFeatureMatch): Promise<Patch> {
+async function preparePatch(
+	evidence: PatchEvidence,
+	state: CandidateCommits,
+	match?: CodeFeatureMatch,
+): Promise<Patch> {
 	const { report } = evidence
 
 	// require a lockfile resolved by the bump or a committed dependency change
@@ -177,7 +181,7 @@ async function preparePatch(evidence: PatchEvidence, state: State, match?: CodeF
 	}
 }
 
-async function commitUpgrade(evidence: PatchEvidence, state: State): Promise<void> {
+async function commitUpgrade(evidence: PatchEvidence, state: CandidateCommits): Promise<void> {
 	const { adapter, report } = evidence
 	requireBaseline(evidence)
 
@@ -309,7 +313,7 @@ function recordRejection({
 	}
 }
 
-type RerunNewFailureOptions = { evidence: PatchEvidence; state: State; error: unknown }
+type RerunNewFailureOptions = { evidence: PatchEvidence; state: CandidateCommits; error: unknown }
 
 // rerun a new test failure once on the restored tree, and keep the Patch only after a clean second run
 async function rerunNewFailure({ evidence, state, error }: RerunNewFailureOptions): Promise<PatchVerification> {
@@ -323,14 +327,14 @@ async function rerunNewFailure({ evidence, state, error }: RerunNewFailureOption
 	return { ...(await verifyTree(evidence, state)), unconfirmedCases: error.failedCases }
 }
 
-async function orderCommits(evidence: PatchEvidence, state: State): Promise<void> {
+async function orderCommits(evidence: PatchEvidence, state: CandidateCommits): Promise<void> {
 	const [first, ...rest] = state.commits
 	if (!first) {
 		throw new Error("Empty patch series")
 	}
 
 	// keep the initial upgrade first and order the remaining commits by role
-	const rank = (commit: State["commits"][number]): number =>
+	const rank = (commit: CandidateCommits["commits"][number]): number =>
 		commit.flag === "dependency" ? 0 : commit.flag === "test" ? 2 : 1
 	const ordered = [first, ...rest.sort((a, b) => rank(a) - rank(b))]
 	if (ordered.every((commit, i) => commit === state.commits[i])) {

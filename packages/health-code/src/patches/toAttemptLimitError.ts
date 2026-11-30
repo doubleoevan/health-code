@@ -35,13 +35,13 @@ export function toAttemptLimitError({ error, context, role }: ToAttemptLimitErro
  */
 export function toTurnError({
 	error,
-	engine,
+	modelInspection,
 	context,
 	role,
 	budget,
 }: {
 	error: unknown
-	engine: ModelInspection
+	modelInspection: ModelInspection
 	context: InspectionContext
 	role: AgentRole
 	budget: ReturnType<typeof attemptBudget>
@@ -53,9 +53,9 @@ export function toTurnError({
 	}
 
 	// name the attempt's cost limit when the attempt's budget ran out before the Inspection's
-	if (isModelCeiling && budget.remainingMicros < engine.ledger.remainingMicros) {
+	if (isModelCeiling && budget.remainingMicros < modelInspection.ledger.remainingMicros) {
 		const limit = role === "repair" ? "repairCost" : "adoptionCost"
-		const limitUsd = agentLimits(role, engine.options.limits).maxCostUsd
+		const limitUsd = agentLimits(role, modelInspection.options.limits).maxCostUsd
 		const ranMs = Date.now() - (context.attemptStarted ?? Date.now())
 		return new LimitReachedError(toLimitReached({ limit, value: limitUsd, ranMs }), toAttemptLimitReason(role))
 	}
@@ -66,12 +66,12 @@ export function toTurnError({
  * Names the attempt's time limit when its time ran out with turns left, and its turn limit after its last turn.
  */
 export function toAttemptEndError({
-	engine,
+	modelInspection,
 	context,
 	role,
 	budget,
 }: {
-	engine: ModelInspection
+	modelInspection: ModelInspection
 	context: InspectionContext
 	role: AgentRole
 	budget: ReturnType<typeof attemptBudget>
@@ -83,7 +83,7 @@ export function toAttemptEndError({
 
 	// name the turn limit after the attempt's last turn
 	const limit = role === "repair" ? "repairTurns" : "adoptionTurns"
-	const turnLimit = agentLimits(role, engine.options.limits).maxTurns
+	const turnLimit = agentLimits(role, modelInspection.options.limits).maxTurns
 	const ranMs = Date.now() - (context.attemptStarted ?? Date.now())
 	return new LimitReachedError(toLimitReached({ limit, value: turnLimit, ranMs }), toAttemptLimitReason(role))
 }

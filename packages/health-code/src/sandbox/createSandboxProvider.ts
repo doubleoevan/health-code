@@ -14,7 +14,7 @@ import { builtInLimits } from "../limitSettings.ts"
 import { toLimit } from "../readLimitSettings.ts"
 import { createModelRequestSandbox } from "./createModelRequestSandbox.ts"
 import { createSandboxDeletion } from "./createSandboxDeletion.ts"
-import { executeCommand, type Instance } from "./executeCommand.ts"
+import { executeCommand, type SandboxRuntimeState } from "./executeCommand.ts"
 import { confirmNetworkPolicy, provisioningHosts, validateRegistryHosts } from "./networkPolicy.ts"
 import { openCredentialSession } from "./openCredentialSession.ts"
 import {
@@ -30,12 +30,12 @@ import { packageManagerInstallFailures, packageManagerInstallScript, restore } f
 import { toSandboxPrefix } from "./reconcileSandboxes.ts"
 import {
 	availabilityReason,
-	checked,
 	providerRequest,
 	type Runtime,
 	refusedAllocation,
+	runRequiredCommand,
 	runtimeCost,
-	translate,
+	toProviderError,
 } from "./requestRuntime.ts"
 import { credentialTarget } from "./setCredentialBinding.ts"
 
@@ -85,7 +85,7 @@ export function connectProvider(
 	let client: Runta | undefined
 
 	// track pending allocations and deletions by inspection identity
-	const instances = new Map<string, Instance>()
+	const instances = new Map<string, SandboxRuntimeState>()
 	const creating = new Map<string, Promise<Runtime>>()
 	const owned = new Set<string>()
 	function sdk(): Runta {
@@ -96,7 +96,7 @@ export function connectProvider(
 		client ??= new Runta({ token, endpoint, timeoutMs: builtInLimits.providerClientMs, fetch: options.fetch })
 		return client
 	}
-	function state(sandbox: Sandbox): Instance {
+	function state(sandbox: Sandbox): SandboxRuntimeState {
 		// retrieve the active runtime for this sandbox
 		const instance = instances.get(sandbox.id)
 		if (!instance) {
@@ -104,7 +104,7 @@ export function connectProvider(
 		}
 		return instance
 	}
-	function locked(sandbox: Sandbox): Instance {
+	function locked(sandbox: Sandbox): SandboxRuntimeState {
 		// require confirmed registry policy before repository work
 		const instance = state(sandbox)
 		if (!instance.locked) {
@@ -112,7 +112,7 @@ export function connectProvider(
 		}
 		return instance
 	}
-	async function withCommand<T>(instance: Instance, work: (runtime: Runtime) => Promise<T>): Promise<T> {
+	async function withCommand<T>(instance: SandboxRuntimeState, work: (runtime: Runtime) => Promise<T>): Promise<T> {
 		// exclude repository commands during policy transitions
 		if (instance.updating) {
 			throw new InspectionError("sandbox-busy", "Sandbox policy transition is active")
@@ -213,7 +213,7 @@ export function connectProvider(
 						throw new SandboxUnavailableError(availabilityReason(response.status))
 					}
 				} catch (error) {
-					throw translate(error)
+					throw toProviderError(error)
 				}
 			}, operation)
 		},
@@ -288,7 +288,7 @@ export function connectProvider(
 				return { id: name }
 			} catch (error) {
 				// translate setup failures into provider errors
-				throw translate(error)
+				throw toProviderError(error)
 			}
 		},
 		async prepareRepository(sandbox, url, operation): Promise<string> {
@@ -318,7 +318,7 @@ export function connectProvider(
 			}
 		},
 		async resetProject(sandbox, operation): Promise<void> {
-			await withCommand(locked(sandbox), (runtime) => checked(runtime, ["sh", "-c", restore], operation))
+			await withCommand(locked(sandbox), (runtime) => runRequiredCommand(runtime, ["sh", "-c", restore], operation))
 		},
 		async installPackageManager(sandbox, request, operation): Promise<void> {
 			// build every path from the fixed package name and a validated version
@@ -334,11 +334,13 @@ export function connectProvider(
 			]
 
 			// run the install as trusted setup under the registry-only policy
-			await withCommand(locked(sandbox), (runtime) => checked(runtime, argv, operation)).catch((error: unknown) => {
-				const marker = error instanceof InspectionError ? /hc-install:([a-z]+)/.exec(error.message)?.[1] : undefined
-				const reason = packageManagerInstallFailures[marker ?? ""] ?? "could not be downloaded"
-				throw new InspectionError("package-manager-install", reason)
-			})
+			await withCommand(locked(sandbox), (runtime) => runRequiredCommand(runtime, argv, operation)).catch(
+				(error: unknown) => {
+					const marker = error instanceof InspectionError ? /hc-install:([a-z]+)/.exec(error.message)?.[1] : undefined
+					const reason = packageManagerInstallFailures[marker ?? ""] ?? "could not be downloaded"
+					throw new InspectionError("package-manager-install", reason)
+				},
+			)
 		},
 		async executeCommand(sandbox, command): Promise<CommandResult> {
 			return executeCommand(locked(sandbox), command)

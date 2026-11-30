@@ -8,17 +8,17 @@ import type { ModelRequestSandboxEvent } from "../models/modelRequestSandbox.ts"
 import type { ModelInspection } from "./inspectModels.ts"
 
 export async function requestHostModel({
-	engine,
+	modelInspection,
 	role,
 	evidence,
 	context,
 }: {
-	engine: ModelInspection
+	modelInspection: ModelInspection
 	role: "releaseSummary" | "featureMatch"
 	evidence: unknown
 	context: InspectionContext
 }): Promise<unknown> {
-	const configured = engine.options.models[role]
+	const configured = modelInspection.options.models[role]
 	const { pricing } = configured
 
 	// build a bounded prompt for the selected host role
@@ -30,14 +30,14 @@ export async function requestHostModel({
 	})
 	const output = builtInLimits.callerReplyTokens
 	const reserve = reserveCost({ pricing, prompt, output })
-	if (engine.modelRequestSandbox && "credential" in configured) {
-		const modelRequestSandbox = engine.modelRequestSandbox
+	if (modelInspection.modelRequestSandbox && "credential" in configured) {
+		const modelRequestSandbox = modelInspection.modelRequestSandbox
 		await modelRequestSandbox.ready({
 			context,
-			ledger: engine.ledger,
+			ledger: modelInspection.ledger,
 			requestMicros: reserve,
 			start: async (name) => {
-				const options = engine.options
+				const options = modelInspection.options
 				if (options.callerModelExecution !== "modelRequestSandbox") {
 					throw new InspectionError("model-request-sandbox", "Invalid model request sandbox configuration")
 				}
@@ -47,17 +47,17 @@ export async function requestHostModel({
 					action: "model-request-sandbox-started",
 					sandboxId: name,
 					inspectionId: context.id,
-					sequence: engine.timeline.length + 1,
+					sequence: modelInspection.timeline.length + 1,
 					timestamp: new Date().toISOString(),
 					detail:
 						"Model request sandbox started. The sandbox provider supplies the model key. This machine doesn’t need it.",
 				}
-				engine.timeline.push(event)
+				modelInspection.timeline.push(event)
 				await context.deliver(() => options.onEvent?.(structuredClone(event)))
 			},
 			route: configured,
 			allocated: (name, reservedUsd) =>
-				engine.meter.start(
+				modelInspection.meter.start(
 					"modelRequestSandbox",
 					name,
 					(ms) => modelRequestSandbox.provider.estimateMaxCost(ms),
@@ -67,9 +67,9 @@ export async function requestHostModel({
 	}
 	const text = await context.step("setup", role, (operation) =>
 		paidRequest({
-			ledger: engine.ledger,
+			ledger: modelInspection.ledger,
 			context,
-			execution: engine.modelRequestSandbox ? "modelRequestSandbox" : undefined,
+			execution: modelInspection.modelRequestSandbox ? "modelRequestSandbox" : undefined,
 			role,
 			step: role,
 			pricing,
@@ -78,8 +78,8 @@ export async function requestHostModel({
 			output,
 			signal: operation.signal,
 			send: async (budget, telemetry) => {
-				if ("credential" in configured && engine.modelRequestSandbox) {
-					return engine.modelRequestSandbox.send({ role, route: configured, prompt, output }, budget)
+				if ("credential" in configured && modelInspection.modelRequestSandbox) {
+					return modelInspection.modelRequestSandbox.send({ role, route: configured, prompt, output }, budget)
 				}
 				if (!("model" in configured)) {
 					throw new InspectionError("invalid-model", "Missing caller model")

@@ -19,7 +19,10 @@ const reasonDetails: Readonly<Record<string, string>> = {
 	"opaque-baseline": "The Baseline test failure could not be attributed to a specific test.",
 	"unconfirmed-failure": "The second attempt did not confirm the first failure.",
 }
-export function untested(reason: string, evidence: Evidence[] = []): Extract<CheckResult, { status: "untested" }> {
+export function toUntestedResult(
+	reason: string,
+	evidence: Evidence[] = [],
+): Extract<CheckResult, { status: "untested" }> {
 	return { status: "untested", reason, detail: reasonDetails[reason] ?? reason, evidence }
 }
 
@@ -50,14 +53,14 @@ function toFailureSignature(result: CheckResult): string {
 	const stable = (diagnostics || output).replace(/\d{4}-\d\d-\d\dT[\d_:.]+Z|\d+ms|\d+\.\d+s/g, "")
 	return `${String(evidence?.exitCode)}:${stable}`
 }
-export async function confirm(
+export async function confirmAgainstBaseline(
 	first: CheckResult,
 	baseline: CheckResult,
 	retry: () => Promise<CheckResult>,
 ): Promise<CheckResult> {
 	// propagate missing baseline evidence before comparing outcomes
 	if (baseline.status === "untested") {
-		return untested(baseline.reason, first.evidence)
+		return toUntestedResult(baseline.reason, first.evidence)
 	}
 	if (first.status !== "failed") {
 		return first
@@ -73,7 +76,7 @@ export async function confirm(
 	const known = toKnownFailures(baseline)
 	const added = first.failingTests.filter((test) => !known.has(toTestFailureKey(test)))
 	if (baseline.status === "failed" && (!first.failingTests.length || !known.size)) {
-		return untested("opaque-baseline", first.evidence)
+		return toUntestedResult("opaque-baseline", first.evidence)
 	}
 
 	// retry new failures before attributing them to the upgrade
@@ -87,7 +90,7 @@ export async function confirm(
 
 		// retain unconfirmed failures when the retry reaches its deadline
 		return {
-			...untested("inspection-deadline", first.evidence),
+			...toUntestedResult("inspection-deadline", first.evidence),
 			attempts: [toAttempt(first)],
 			unconfirmedTests: added,
 			excluded: first.failingTests.filter((test) => known.has(toTestFailureKey(test))),
@@ -183,7 +186,7 @@ function compareAttempts({
 	// retain the first attempt's failures when they cannot be reproduced
 	if (second.status !== "failed") {
 		return {
-			...untested(second.status === "untested" ? second.reason : "unconfirmed-failure", evidence),
+			...toUntestedResult(second.status === "untested" ? second.reason : "unconfirmed-failure", evidence),
 			...observed,
 			unconfirmedTests: added,
 		}
@@ -199,7 +202,7 @@ function compareAttempts({
 			unconfirmedTests: added.filter((test) => !repeated.has(toTestFailureKey(test))),
 		}
 	}
-	return { ...untested("unconfirmed-failure", evidence), ...observed, unconfirmedTests: added }
+	return { ...toUntestedResult("unconfirmed-failure", evidence), ...observed, unconfirmedTests: added }
 }
 
 function isDeadline(error: unknown): boolean {

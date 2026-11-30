@@ -38,8 +38,8 @@ export async function inspectRepository(
 	const input = { ...request, sandboxProvider: request.sandboxProvider ?? createSandboxProvider() }
 
 	// select the model-backed inspection contract and validate the repository
-	const engine = createEngine(input)
-	const options = { ...toCheckOptions(input, engine), mode: toInspectionMode(input) }
+	const modelInspection = createModelInspection(input)
+	const options = { ...toCheckOptions(input, modelInspection), mode: toInspectionMode(input) }
 	const repositoryUrl = toRepositoryUrl(options.repositoryUrl)
 
 	// Validate the requested revision before allocating either runtime.
@@ -47,17 +47,17 @@ export async function inspectRepository(
 		throw new InspectionError("invalid-revision", "Expected a full commit SHA")
 	}
 	requireApplicationVariables(options.applicationEnvironment)
-	const context = new InspectionContext(options, engine && ((event) => engine.forward(event)), {
-		hasCleanupReserve: Boolean(engine?.modelRequestSandbox),
-		hasModels: Boolean(engine),
+	const context = new InspectionContext(options, modelInspection && ((event) => modelInspection.forward(event)), {
+		hasCleanupReserve: Boolean(modelInspection?.modelRequestSandbox),
+		hasModels: Boolean(modelInspection),
 	})
-	if (engine) {
-		engine.ledger.end = context.end - context.cleanupMs
+	if (modelInspection) {
+		modelInspection.ledger.end = context.end - context.cleanupMs
 	}
 
 	// retain the allocation identity for cleanup on all exit paths
 	const provider = options.sandboxProvider
-	const runtime = new RepositoryRuntime(context, repositoryUrl, engine)
+	const runtime = new RepositoryRuntime(context, repositoryUrl, modelInspection)
 	let inspectionReport: InspectionReport | undefined
 	let failure: InspectionError | undefined
 	try {
@@ -66,17 +66,17 @@ export async function inspectRepository(
 		await context.step("setup", "Check sandbox availability", (config) =>
 			provider.checkAvailability({ ...config, timeoutMs: Math.min(builtInLimits.controlCallMs, config.timeoutMs) }),
 		)
-		inspectionReport = await inspectWithRecovery({ runtime, context, engine, revision: input.revision })
+		inspectionReport = await inspectWithRecovery({ runtime, context, modelInspection, revision: input.revision })
 	} catch (error) {
 		failure = asFailure(error)
 	} finally {
 		context.cleaningUp = true
 
 		// release allocated resources even if setup failed
-		failure = await releaseAllocations({ context, allocation: runtime.allocation, engine, failure })
+		failure = await releaseAllocations({ context, allocation: runtime.allocation, modelInspection, failure })
 	}
 	if (failure || !inspectionReport) {
-		return failInspection(context, failure, engine)
+		return failInspection(context, failure, modelInspection)
 	}
 
 	// emit completion after teardown succeeds
@@ -91,13 +91,15 @@ export async function inspectRepository(
 	} catch (error) {
 		// preserve delivery failure evidence on the inspection error
 		const failed = asFailure(error)
-		recordFailureEvidence({ error: failed, context, engine })
+		recordFailureEvidence({ error: failed, context, modelInspection })
 		throw failed
 	}
 
 	// Include every prompt dispatched before cleanup completed.
 	inspectionReport.promptVersions = context.prompts.references
-	return engine ? engine.buildInspectionReport(redactSecretsIn(inspectionReport)) : redactSecretsIn(inspectionReport)
+	return modelInspection
+		? modelInspection.buildInspectionReport(redactSecretsIn(inspectionReport))
+		: redactSecretsIn(inspectionReport)
 }
 
 // reject names that would override the trusted sandbox controls
@@ -112,17 +114,17 @@ function requireApplicationVariables(setting: InspectionOptions["applicationEnvi
 async function inspectWithRecovery({
 	runtime,
 	context,
-	engine,
+	modelInspection,
 	revision,
 }: {
 	runtime: RepositoryRuntime
 	context: InspectionContext
-	engine?: ModelInspection
+	modelInspection?: ModelInspection
 	revision?: string
 }): Promise<InspectionReport> {
 	// Establish the first inspected checkout under the registry network policy.
 	const checkout = await runtime.open(revision)
-	const first = await inspectProject({ context, ...checkout, engine })
+	const first = await inspectProject({ context, ...checkout, modelInspection })
 	if (!first.sandboxUnavailable) {
 		return first
 	}
@@ -136,8 +138,8 @@ async function inspectWithRecovery({
 
 		// Keep the replacement on the original commit and repeat its baseline.
 		const replacement = await runtime.open(first.repository.commit, "Create replacement sandbox")
-		engine?.resume(first)
-		const retried = await inspectProject({ context, ...replacement, engine, previous: first })
+		modelInspection?.resume(first)
+		const retried = await inspectProject({ context, ...replacement, modelInspection, previous: first })
 
 		// Select the report using the replacement's own installation evidence.
 		const install = retried.baseline.install
@@ -170,7 +172,7 @@ async function inspectWithRecovery({
 	}
 }
 
-function createEngine(
+function createModelInspection(
 	input: (InspectionOptions | InspectionOptionsV2 | PreviousInspectionOptions | ModelRequestSandboxOptions) &
 		WithSandboxProvider,
 ): ModelInspection | undefined {
@@ -191,12 +193,12 @@ function createEngine(
 async function releaseAllocations({
 	context,
 	allocation,
-	engine,
+	modelInspection,
 	failure,
 }: {
 	context: InspectionContext
 	allocation?: Sandbox
-	engine?: ModelInspection
+	modelInspection?: ModelInspection
 	failure?: InspectionError
 }): Promise<InspectionError | undefined> {
 	const provider = context.options.sandboxProvider
@@ -209,8 +211,8 @@ async function releaseAllocations({
 	}
 
 	// Include a model request sandbox whose creation reply may have been lost.
-	if (engine?.modelRequestSandbox?.name) {
-		const { name, provider } = engine.modelRequestSandbox
+	if (modelInspection?.modelRequestSandbox?.name) {
+		const { name, provider } = modelInspection.modelRequestSandbox
 		releases.push({ id: name, close: (op) => provider.close(name, op) })
 	}
 
@@ -222,7 +224,7 @@ async function releaseAllocations({
 				await bounded((signal) => close({ timeoutMs, signal }), { timeoutMs })
 
 				// Stop billing time only after acknowledgement.
-				engine?.meter.deleted(id)
+				modelInspection?.meter.deleted(id)
 				return true
 			} catch {
 				return false
@@ -253,35 +255,35 @@ async function releaseAllocations({
 function recordFailureEvidence({
 	error,
 	context,
-	engine,
+	modelInspection,
 }: {
 	error: InspectionError
 	context: InspectionContext
-	engine?: ModelInspection
+	modelInspection?: ModelInspection
 }): void {
 	// Preserve the accounting cutoff even when no Inspection Report can be returned.
-	if (engine) {
-		error.runtimeUsage = engine.meter.snapshot(engine.ledger.usage)
+	if (modelInspection) {
+		error.runtimeUsage = modelInspection.meter.snapshot(modelInspection.ledger.usage)
 	}
 	error.promptVersions = context.prompts.references
-	error.timeline = engine?.timeline ?? context.timeline
+	error.timeline = modelInspection?.timeline ?? context.timeline
 }
 
 async function failInspection(
 	context: InspectionContext,
 	failure?: InspectionError,
-	engine?: ModelInspection,
+	modelInspection?: ModelInspection,
 ): Promise<never> {
 	// Publish the terminal failure with redacted diagnostic details.
 	const error = failure ?? new InspectionError("inspection-failed", "Inspection did not return a report")
-	recordFailureEvidence({ error, context, engine })
+	recordFailureEvidence({ error, context, modelInspection })
 	try {
 		await context.emit({
 			type: "inspection.failed",
 			code: error.code,
 			message: redactSecretsIn(error.message),
 			...(error.cleanupId ? { cleanupId: error.cleanupId } : {}),
-			...(engine && error.cleanupIds ? { cleanupIds: error.cleanupIds } : {}),
+			...(modelInspection && error.cleanupIds ? { cleanupIds: error.cleanupIds } : {}),
 			...(error.runtimeUsage ? { runtimeUsage: error.runtimeUsage } : {}),
 		})
 	} catch {
@@ -294,9 +296,9 @@ async function failInspection(
 function toCheckOptions(
 	input: (InspectionOptions | InspectionOptionsV2 | PreviousInspectionOptions | ModelRequestSandboxOptions) &
 		WithSandboxProvider,
-	engine?: ModelInspection,
+	modelInspection?: ModelInspection,
 ): InspectionOptions & WithSandboxProvider {
-	return engine
+	return modelInspection
 		? {
 				repositoryUrl: input.repositoryUrl,
 				sandboxProvider: input.sandboxProvider,
@@ -306,7 +308,7 @@ function toCheckOptions(
 				upgrade: input.upgrade,
 				applicationEnvironment: input.applicationEnvironment,
 				includeTestInventory: true,
-				limits: { ...engine.limits, maxDurationMs: engine.options.limits?.maxDurationMs },
+				limits: { ...modelInspection.limits, maxDurationMs: modelInspection.options.limits?.maxDurationMs },
 			}
 		: (input as InspectionOptions & WithSandboxProvider)
 }

@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { InspectionError } from "../src/contracts.ts"
 import { listUpgrades } from "../src/index.ts"
 import { builtInLimits } from "../src/limitSettings.ts"
-import { executeCommand, type Instance } from "../src/sandbox/executeCommand.ts"
+import { executeCommand, type SandboxRuntimeState } from "../src/sandbox/executeCommand.ts"
 import { createFakeGithub } from "../src/upgrades/createFakeGithub.ts"
 import { readBoundedText } from "../src/upgrades/readBoundedJson.ts"
 import { type GithubSession, requestGithubApi, toAbortError } from "../src/upgrades/requestGithubApi.ts"
@@ -29,8 +29,15 @@ test("the observer gets its own five minutes after an install that used all of i
 				stderrTruncated: false,
 			}
 		},
-	} as unknown as Instance["runtime"]
-	const instance: Instance = { runtime, locked: true, updating: false, commands: 0, hosts: [], observations: new Map() }
+	} as unknown as SandboxRuntimeState["runtime"]
+	const instance: SandboxRuntimeState = {
+		runtime,
+		locked: true,
+		updating: false,
+		commands: 0,
+		hosts: [],
+		observations: new Map(),
+	}
 
 	// give the install one second, as if the rest of its limit were spent
 	await executeCommand(instance, { argv: ["npm", "install"], timeoutMs: 1000, observe: true })

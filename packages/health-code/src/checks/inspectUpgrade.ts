@@ -1,5 +1,5 @@
 import type { Baseline, CheckResult, EcosystemAdapter, Observation, UpgradeReport } from "../contracts.ts"
-import { confirm, excludeBaselineFailures, isComparable, untested } from "./confirmCheck.ts"
+import { confirmAgainstBaseline, excludeBaselineFailures, isComparable, toUntestedResult } from "./confirmCheck.ts"
 
 function getInstallVerificationIssue(observation: Observation): string | undefined {
 	if (observation.findings.length) {
@@ -25,7 +25,7 @@ export async function inspectUpgrade({
 	// Preserve independently comparable checks when the original build is unavailable.
 	if (adapter.project?.typecheck !== "none" && !isComparable(baseline.typecheck)) {
 		report.coverage = "partial"
-		report.typecheck = untested("baseline-typecheck-unavailable")
+		report.typecheck = toUntestedResult("baseline-typecheck-unavailable")
 	}
 
 	// start each installation check from the inspected project
@@ -34,7 +34,7 @@ export async function inspectUpgrade({
 	report.install = initialInstall.check
 	report.observation = initialInstall.observation
 	if (!getInstallVerificationIssue(report.observation)) {
-		report.install = await confirm(initialInstall.check, baseline.install, async () => {
+		report.install = await confirmAgainstBaseline(initialInstall.check, baseline.install, async () => {
 			// recreate the upgrade to confirm a failing install
 			await adapter.resetProject()
 			const confirmationInstall = await adapter.bumpDependency(report)
@@ -46,8 +46,8 @@ export async function inspectUpgrade({
 	// Stop on an observed finding and keep a missing observation inconclusive.
 	const reason = getInstallVerificationIssue(report.observation)
 	if (reason || report.install.status !== "passed") {
-		report.result = reason ? untested(reason, report.install.evidence) : report.install
-		report.tests = report.typecheck = untested(reason ?? "install-failed")
+		report.result = reason ? toUntestedResult(reason, report.install.evidence) : report.install
+		report.tests = report.typecheck = toUntestedResult(reason ?? "install-failed")
 
 		// Run the available checks when the install succeeded without an observed finding.
 		if (reason === "incomplete-observation" && report.install.status === "passed") {
@@ -82,7 +82,7 @@ async function runAvailableUpgradeChecks(
 	if (isComparable(baseline.typecheck)) {
 		report.typecheck = excludeBaselineFailures(await adapter.typecheck(), baseline.typecheck)
 	} else {
-		report.typecheck = untested(
+		report.typecheck = toUntestedResult(
 			adapter.project?.typecheck === "none" ? "no-tsconfig" : "baseline-typecheck-unavailable",
 		)
 	}
@@ -99,7 +99,9 @@ async function checkStages(adapter: EcosystemAdapter, report: UpgradeReport, bas
 		// run and confirm each applicable check against the baseline
 		const firstCheck = stage === "tests" ? await adapter.test() : await adapter.typecheck()
 		report[stage] = firstCheck
-		report[stage] = await confirm(firstCheck, baseline[stage], () => repeatCheck({ adapter, report, stage, baseline }))
+		report[stage] = await confirmAgainstBaseline(firstCheck, baseline[stage], () =>
+			repeatCheck({ adapter, report, stage, baseline }),
+		)
 		const checked = report[stage]
 		const interrupted =
 			checked.status === "untested" &&
@@ -108,9 +110,9 @@ async function checkStages(adapter: EcosystemAdapter, report: UpgradeReport, bas
 		// retain the observation or deadline reason that stopped the stage
 		const reason = getInstallVerificationIssue(report.observation) ?? (interrupted ? checked.reason : undefined)
 		if (reason) {
-			report.result = untested(reason, checked.evidence)
+			report.result = toUntestedResult(reason, checked.evidence)
 			if (stage === "typecheck") {
-				report.tests = untested(reason)
+				report.tests = toUntestedResult(reason)
 			}
 
 			// stop before running another stage after a blocking finding
@@ -137,7 +139,7 @@ async function repeatCheck({
 	report.observation = install.observation
 	report.install.evidence = [...report.install.evidence, ...install.check.evidence]
 	if (install.check.status !== "passed" || getInstallVerificationIssue(install.observation)) {
-		return untested("confirmation-install-unavailable", install.check.evidence)
+		return toUntestedResult("confirmation-install-unavailable", install.check.evidence)
 	}
 
 	// rerun the failed stage with its build prerequisites
@@ -149,7 +151,7 @@ async function repeatCheck({
 
 		// preserve a missing confirmation build as untested
 		if (typecheck.status !== "passed") {
-			return untested("confirmation-build-unavailable", typecheck.evidence)
+			return toUntestedResult("confirmation-build-unavailable", typecheck.evidence)
 		}
 	}
 	return adapter.test()

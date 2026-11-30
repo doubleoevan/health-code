@@ -20,7 +20,7 @@ import {
 	type UpgradeReport,
 	type WithSandboxProvider,
 } from "../contracts.ts"
-import { agentLimits, cap, type Ledger } from "../models/modelBudget.ts"
+import { agentLimits, type ModelSpendLedger, toModelLimit } from "../models/modelBudget.ts"
 import {
 	ModelRequestSandboxAllocation,
 	type ModelRequestSandboxEvent,
@@ -51,7 +51,7 @@ export class ModelInspection {
 
 	// Track the initial hold until the first repository runtime is deleted.
 	readonly repositoryReservationMicros: number
-	readonly ledger: Ledger
+	readonly ledger: ModelSpendLedger
 	readonly matchLimit: number
 	attempt?: { attemptId: string; role: AgentRole }
 
@@ -70,7 +70,7 @@ export class ModelInspection {
 		this.limits = {
 			...options.limits,
 			maxCostUsd: toLimit("inspectionCost", options.limits?.maxCostUsd),
-			maxUpgrades: cap(options.limits?.maxUpgrades, 6),
+			maxUpgrades: toModelLimit(options.limits?.maxUpgrades, 6),
 			maxDurationMs: toInspectionWindow(options.limits, true).durationMs,
 		}
 		this.matchLimit = options.limits?.maxFeatureMatches ?? 3
@@ -311,7 +311,7 @@ export class ModelInspection {
 		try {
 			// accept only sources present in the collected evidence
 			const summary = summarySchema.parse(
-				await requestHostModel({ engine: this, role: "releaseSummary", evidence, context }),
+				await requestHostModel({ modelInspection: this, role: "releaseSummary", evidence, context }),
 			)
 			if (summary.sources.length && summary.sources.every((source) => sources.includes(source))) {
 				report.releaseSummary = summary
@@ -320,7 +320,7 @@ export class ModelInspection {
 				// request feature matches against observed source usage
 				const matches = matchSchema.parse(
 					await requestHostModel({
-						engine: this,
+						modelInspection: this,
 						role: "featureMatch",
 						evidence: { notes: evidence.notes, summary: report.releaseSummary, usage: usage.usage },
 						context,

@@ -42,7 +42,7 @@ export async function replayPatch(
 ): Promise<{
 	report: UpgradeReportV2
 	starts: number
-	engine: ModelInspection
+	modelInspection: ModelInspection
 	adapter: NodeAdapter
 	inspectionReport: InspectionReport
 	workingTreeReadCount: number
@@ -132,10 +132,10 @@ export async function replayPatch(
 		}
 	}
 
-	// connect the model engine and adapter to the fake sandbox
+	// connect the model inspection and adapter to the fake sandbox
 	const options = { repositoryUrl: "https://github.com/example/project", sandboxProvider: provider }
 	const context = new InspectionContext(options)
-	const engine = new ModelInspection({ ...options, limits: toReplayLimits(mode), models: fixtureModels })
+	const modelInspection = new ModelInspection({ ...options, limits: toReplayLimits(mode), models: fixtureModels })
 	const adapter = new NodeAdapter(context, sandbox)
 	const sources = toLinkedSources(mode)
 	adapter.project = { manager: "npm", version: "1", sources, skipped: [], typecheck: "check", environment: [] }
@@ -299,7 +299,7 @@ export async function replayPatch(
 			],
 		},
 	}
-	await evaluatePatch(engine, evidence)
+	await evaluatePatch(modelInspection, evidence)
 
 	// evaluate the ranked feature against the accepted upgrade
 	if (adoption) {
@@ -311,15 +311,16 @@ export async function replayPatch(
 			disposition: "ranked",
 		}
 		report.featureMatches.push(match)
-		await evaluatePatch(engine, evidence, match)
+		await evaluatePatch(modelInspection, evidence, match)
 	}
 	return {
 		report,
-		engine,
+		modelInspection,
 		adapter,
 		inspectionReport,
 		workingTreeReadCount,
-		starts: engine.timeline.filter((event) => event.type === "sandbox.event" && event.action === "agent-started")
-			.length,
+		starts: modelInspection.timeline.filter(
+			(event) => event.type === "sandbox.event" && event.action === "agent-started",
+		).length,
 	}
 }

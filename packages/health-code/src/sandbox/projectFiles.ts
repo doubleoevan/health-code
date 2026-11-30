@@ -2,7 +2,7 @@ import { checkOperation } from "../boundOperation.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
 import { builtInLimits } from "../limitSettings.ts"
 import { buildGuestArguments } from "./buildGuestArguments.ts"
-import { checked, type Runtime } from "./requestRuntime.ts"
+import { type Runtime, runRequiredCommand } from "./requestRuntime.ts"
 
 // the largest project file a read returns or a write accepts: the bound on edit contents
 const maxProjectFileBytes = builtInLimits.maxEditBytes
@@ -55,7 +55,7 @@ export function readProjectFile({
 	path: string
 	operation: Operation
 }): Promise<string> {
-	return checked(
+	return runRequiredCommand(
 		runtime,
 		buildGuestArguments(
 			{

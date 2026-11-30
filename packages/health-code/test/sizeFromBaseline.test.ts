@@ -188,23 +188,26 @@ test("a repair attempt runs past four hours after a 40 minute Baseline, with the
 		repair: { ...route, pricing },
 		featureAdoption: { ...route, pricing },
 	}
-	const engine = new ModelInspection({ repositoryUrl: fixtureUrl, sandboxProvider, models })
+	const modelInspection = new ModelInspection({ repositoryUrl: fixtureUrl, sandboxProvider, models })
 	const context = new InspectionContext({ repositoryUrl: fixtureUrl, sandboxProvider }, undefined, { hasModels: true })
-	engine.ledger.end = context.end - context.cleanupMs
+	modelInspection.ledger.end = context.end - context.cleanupMs
 
 	// meter the repository runtime reserved to the four hour end
 	const quote = (durationMs: number): number => sandboxProvider.estimateMaxCost(durationMs)
-	engine.meter.start("repository", "fixture", quote, quote(context.end - Date.now() + context.cleanupMs))
-	const before = engine.ledger.remainingMicros
-	engine.growWindow(context, context.finishBaseline(toBaseline({ install: 10 * minute, tests: [30 * minute] })))
+	modelInspection.meter.start("repository", "fixture", quote, quote(context.end - Date.now() + context.cleanupMs))
+	const before = modelInspection.ledger.remainingMicros
+	modelInspection.growWindow(
+		context,
+		context.finishBaseline(toBaseline({ install: 10 * minute, tests: [30 * minute] })),
+	)
 
 	// let a repair attempt that starts near four hours run on the grown window, and report it
 	assert.equal(Math.round((context.end - context.started) / minute), 320)
-	assert.ok(engine.ledger.end > context.started + 5 * hour)
-	assert.equal(engine.limits.maxDurationMs, context.end - context.started)
+	assert.ok(modelInspection.ledger.end > context.started + 5 * hour)
+	assert.equal(modelInspection.limits.maxDurationMs, context.end - context.started)
 
 	// reserve the extra 80 minutes of sandbox time before any later model request
-	const extraMicros = before - engine.ledger.remainingMicros
+	const extraMicros = before - modelInspection.ledger.remainingMicros
 	assert.ok(Math.abs(extraMicros - (80 / 60) * 0.5 * 1e6) < 1000, String(extraMicros))
 })
 

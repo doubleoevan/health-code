@@ -6,13 +6,13 @@ import type { decision } from "./proposeEdits.ts"
 import { reviewNewTest, reviewTestEdit } from "./reviewTestEdit.ts"
 import { caseMatchesTitle } from "./testCaseName.ts"
 import {
+	type CandidateCommits,
 	cleanInstall,
 	hasCase,
 	type PatchEvidence,
 	readPatchVerificationInputs,
 	recordCommit,
 	requireBaseline,
-	type State,
 	workspace,
 } from "./verifyCandidate.ts"
 
@@ -24,7 +24,7 @@ export async function applyDecision({
 	testFiles,
 }: {
 	evidence: PatchEvidence
-	state: State
+	state: CandidateCommits
 	match?: CodeFeatureMatch
 	edit: z.infer<typeof decision>
 	testFiles: Set<string>
@@ -98,7 +98,7 @@ async function proveBehavior({
 	behaviorChange,
 }: {
 	evidence: PatchEvidence
-	state: State
+	state: CandidateCommits
 	file: string
 	contents: string
 
@@ -180,7 +180,11 @@ function adjacentTest(file: string, tests: Set<string>): boolean {
 	const suffix = file.match(/\.(?:test|spec)\.[cm]?[jt]sx?$/)?.[0]
 	return !!suffix && [...tests].some((known) => posix.dirname(file) === posix.dirname(known) && known.endsWith(suffix))
 }
-function prepareEdits(edit: z.infer<typeof decision>, state: State, created: Set<string>): Map<string, string> {
+function prepareEdits(
+	edit: z.infer<typeof decision>,
+	state: CandidateCommits,
+	created: Set<string>,
+): Map<string, string> {
 	const changed = new Map<string, string>()
 
 	// resolve each edit against the latest proposed contents
@@ -222,7 +226,7 @@ async function reviewTestFile({
 	mockDependency,
 }: {
 	evidence: PatchEvidence
-	state: State
+	state: CandidateCommits
 	file: string
 	contents: string
 	create: boolean
@@ -260,7 +264,7 @@ async function reviewTests({
 	created: Set<string>
 	changed: Map<string, string>
 	testFiles: Set<string>
-	state: State
+	state: CandidateCommits
 
 	// bind test changes to their upgrade evidence
 	match?: CodeFeatureMatch

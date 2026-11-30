@@ -3,12 +3,12 @@ import { ApiError } from "@runta/runta-sdk"
 import { bounded, checkOperation } from "../boundOperation.ts"
 import type { Operation, Sandbox } from "../contracts.ts"
 import { builtInLimits } from "../limitSettings.ts"
-import type { Instance } from "./executeCommand.ts"
-import { type Runtime, translate } from "./requestRuntime.ts"
+import type { SandboxRuntimeState } from "./executeCommand.ts"
+import { type Runtime, toProviderError } from "./requestRuntime.ts"
 
 // the allocations a provider tracks by inspection identity, and how it finds a runtime by sandbox ID
 export type SandboxAllocations = {
-	instances: Map<string, Instance>
+	instances: Map<string, SandboxRuntimeState>
 	creating: Map<string, Promise<Runtime>>
 	owned: Set<string>
 	getRuntime: (sandboxId: string) => Promise<Runtime>
@@ -89,7 +89,7 @@ export function createSandboxDeletion(
 				}
 				if (attempt === 2) {
 					// propagate the terminal deletion error after bounded retries
-					throw translate(error)
+					throw toProviderError(error)
 				}
 				await delay(1000 * (attempt + 1), undefined, { signal })
 			}

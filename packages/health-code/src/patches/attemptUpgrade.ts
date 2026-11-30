@@ -16,11 +16,11 @@ import { type decision, editToolBytes, readDecision } from "./proposeEdits.ts"
 import { requestAgentTurn } from "./requestAgentTurn.ts"
 import { toAttemptEndError, toAttemptLimitError, toTurnError } from "./toAttemptLimitError.ts"
 import {
+	type CandidateCommits,
 	cleanInstall,
 	type PatchEvidence,
 	type PatchVerificationInputs,
 	requireBaseline,
-	type State,
 	verifyTree,
 	workspace,
 } from "./verifyCandidate.ts"
@@ -29,9 +29,9 @@ import {
 const maxTestSourceBytes = 64 * 1024
 
 export async function attemptUpgrade(
-	engine: ModelInspection,
+	modelInspection: ModelInspection,
 	evidence: PatchEvidence,
-	state: State,
+	state: CandidateCommits,
 	match?: CodeFeatureMatch,
 ): Promise<void> {
 	// choose the role and its budget from the upgrade evidence
@@ -43,7 +43,7 @@ export async function attemptUpgrade(
 	}
 	const role = match ? "featureAdoption" : "repair"
 	evidence.context.attemptStarted = Date.now()
-	const budget = attemptBudget(role, engine.options.limits)
+	const budget = attemptBudget(role, modelInspection.options.limits)
 	evidence.context.attemptEnd = budget.end
 	const files = new Set([
 		...evidence.usage.usage.map((entry) => entry.file),
@@ -58,7 +58,7 @@ export async function attemptUpgrade(
 	const initialSource = initial.files
 
 	// start the attempt's turn and version tracking
-	engine.attempt = { role, attemptId: randomUUID() }
+	modelInspection.attempt = { role, attemptId: randomUUID() }
 	const publishedVersions = new Map<string, string[]>()
 	let started = false
 	let turn = 0
@@ -74,7 +74,7 @@ export async function attemptUpgrade(
 		// include prior attempts and inspected source evidence in the request
 		const prompt = await fitAgentPrompt({
 			build: (material) => buildPrompt(role, material, evidence.context.prompts),
-			maxBytes: engine.options.models[role].pricing.maxInputTokens - editToolBytes - requestOverheadBytes,
+			maxBytes: modelInspection.options.models[role].pricing.maxInputTokens - editToolBytes - requestOverheadBytes,
 			evidence: {
 				requestedTests: state.requestedTests,
 				diagnostics,
@@ -94,9 +94,11 @@ export async function attemptUpgrade(
 		})
 
 		// request the next bounded model turn. a ceiling the attempt's own cost or time set ends it with its reason
-		const answer = await requestAgentTurn({ engine, evidence, role, prompt, started, budget }).catch((error) => {
-			throw toTurnError({ error, engine, context: evidence.context, role, budget })
-		})
+		const answer = await requestAgentTurn({ modelInspection, evidence, role, prompt, started, budget }).catch(
+			(error) => {
+				throw toTurnError({ error, modelInspection, context: evidence.context, role, budget })
+			},
+		)
 
 		// read and apply the model's decision
 		started = true
@@ -142,7 +144,7 @@ export async function attemptUpgrade(
 			lastEvidence = await reportRejectedTurn({ evidence, state, role, turn, error, proposedEdit })
 		}
 	}
-	throw toAttemptEndError({ engine, context: evidence.context, role, budget })
+	throw toAttemptEndError({ modelInspection, context: evidence.context, role, budget })
 }
 
 // list installed versions for direct dependencies in every workspace
@@ -168,7 +170,7 @@ async function reportRejectedTurn({
 	evidence: PatchEvidence
 	role: AgentRole
 	turn: number
-	state: State
+	state: CandidateCommits
 	error: unknown
 	proposedEdit: boolean
 }): Promise<string> {
@@ -202,8 +204,8 @@ async function readRequestedEvidence({
 }: {
 	edit: ReturnType<typeof decision.parse>
 	evidence: PatchEvidence
-	state: State
-	initial: State
+	state: CandidateCommits
+	initial: CandidateCommits
 
 	// retain discovered tests and registry lookups for this attempt
 	testFiles: Set<string>
@@ -269,7 +271,7 @@ async function loadAllowedFiles({
 	files,
 }: {
 	evidence: PatchEvidence
-	state: State
+	state: CandidateCommits
 	files: Set<string>
 }): Promise<void> {
 	// restrict model-visible files to the baseline inventory
@@ -285,7 +287,7 @@ async function loadAllowedFiles({
 		}
 	}
 }
-async function collectDiagnostics(evidence: PatchEvidence, state: State): Promise<string> {
+async function collectDiagnostics(evidence: PatchEvidence, state: CandidateCommits): Promise<string> {
 	const { adapter } = evidence
 
 	// restore the committed candidate before collecting diagnostics
@@ -332,7 +334,7 @@ function recordBenefit({
 }: {
 	match: CodeFeatureMatch
 	evidence: PatchEvidence
-	state: State
+	state: CandidateCommits
 	initialSource: Map<string, string>
 	testFiles: Set<string>
 }): void {

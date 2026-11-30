@@ -8,14 +8,14 @@ import { editToolBytes } from "./proposeEdits.ts"
 import type { PatchEvidence } from "./verifyCandidate.ts"
 
 export async function requestAgentTurn({
-	engine,
+	modelInspection,
 	evidence,
 	role,
 	prompt,
 	started,
 	budget,
 }: {
-	engine: ModelInspection
+	modelInspection: ModelInspection
 	evidence: PatchEvidence
 	role: AgentRole
 	prompt: string
@@ -28,13 +28,13 @@ export async function requestAgentTurn({
 	if (!provider.openCredentialSession) {
 		throw new InspectionError("credential-binding", "Provider lacks a verified credential capability")
 	}
-	const route = engine.options.models[role]
+	const route = modelInspection.options.models[role]
 
 	// cap verification and generation by the attempt and inspection deadlines
 	const operation = {
 		timeoutMs: Math.max(
 			1,
-			Math.min(builtInLimits.credentialSessionMs, budget.end - Date.now(), engine.ledger.end - Date.now()),
+			Math.min(builtInLimits.credentialSessionMs, budget.end - Date.now(), modelInspection.ledger.end - Date.now()),
 		),
 		signal: context.options.signal,
 		cleanupDeadline: context.end,
@@ -45,7 +45,7 @@ export async function requestAgentTurn({
 	try {
 		// reserve a single-token credential probe before announcing startup
 		await paidRequest({
-			ledger: engine.ledger,
+			ledger: modelInspection.ledger,
 			context,
 			role,
 			step: "verify credential",
@@ -59,13 +59,13 @@ export async function requestAgentTurn({
 			verification: true,
 		})
 		if (!started) {
-			await engine.emitAgentStarted(context, sandbox)
+			await modelInspection.emitAgentStarted(context, sandbox)
 		}
 
 		// charge the full model turn against the same attempt budget
 		return await context.step("setup", agentRoleLabels[role], (step) =>
 			paidRequest({
-				ledger: engine.ledger,
+				ledger: modelInspection.ledger,
 				context,
 				attempt: budget,
 				role,

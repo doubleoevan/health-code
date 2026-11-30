@@ -49,7 +49,7 @@ export type PatchEvidence = {
 	baseTests?: Observation
 }
 
-export type State = {
+export type CandidateCommits = {
 	base: string
 	bumpTip?: string
 	unresolvedBump?: boolean
@@ -158,7 +158,7 @@ export function requireBaseline(evidence: PatchEvidence): asserts evidence is Pa
 
 export async function recordCommit(
 	evidence: PatchEvidence,
-	state: State,
+	state: CandidateCommits,
 	subject: string,
 	files: string[],
 	flag?: "dependency" | "test",
@@ -212,7 +212,7 @@ export class NewTestFailureError extends Error {
 	}
 }
 
-export async function verifyTree(evidence: PatchEvidence, state: State): Promise<PatchVerification> {
+export async function verifyTree(evidence: PatchEvidence, state: CandidateCommits): Promise<PatchVerification> {
 	requireBaseline(evidence)
 	const { adapter, baselinePatchVerificationInputs, baseInstall, baseTests, inspectionReport } = evidence
 

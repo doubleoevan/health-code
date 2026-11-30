@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { confirm, excludeBaselineFailures, isComparable } from "../src/checks/confirmCheck.ts"
+import { confirmAgainstBaseline, excludeBaselineFailures, isComparable } from "../src/checks/confirmCheck.ts"
 import { readTypeErrors } from "../src/checks/readTypeErrors.ts"
 import type { CheckResult } from "../src/contracts.ts"
 
@@ -32,7 +32,7 @@ test("existing type errors permit a comparison and new ones fail", async () => {
 	for (const output of [`${known}src/b.ts(1,1): error TS2304: Cannot find name 'b'.\n`, known + known, "crashed"]) {
 		assert.equal(excludeBaselineFailures(failed(output), baseline).status, "failed")
 	}
-	const confirmed = await confirm(failed(known + known), baseline, async () => failed(known + known))
+	const confirmed = await confirmAgainstBaseline(failed(known + known), baseline, async () => failed(known + known))
 	assert.equal(confirmed.status, "failed")
 	assert.equal(confirmed.status === "failed" && confirmed.failingTests.length, 1)
 })

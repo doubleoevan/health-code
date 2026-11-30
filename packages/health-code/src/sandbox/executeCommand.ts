@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto"
 import { type Command, type CommandResult, InspectionError, type Observation, type Operation } from "../contracts.ts"
 import { builtInLimits } from "../limitSettings.ts"
 import { buildTestCommand } from "./buildTestCommand.ts"
-import { checked, exec, type Runtime, remainingOperation } from "./requestRuntime.ts"
+import { type Runtime, remainingOperation, runCommand, runRequiredCommand } from "./requestRuntime.ts"
 
 // the largest observer reply, which holds up to 2,000 findings for each channel
 const maxObserverReplyBytes = 8 * 1024 * 1024
 
-export type Instance = {
+export type SandboxRuntimeState = {
 	runtime: Runtime
 	locked: boolean
 	updating: boolean
@@ -20,7 +20,7 @@ export type Instance = {
 }
 
 async function replaceTestCapture(
-	instance: Instance,
+	instance: SandboxRuntimeState,
 	command: { argv: string[] },
 	capture: string | undefined,
 	remaining: () => Operation,
@@ -30,13 +30,13 @@ async function replaceTestCapture(
 		const previous = instance.testCapture
 		instance.testCapture = capture
 		if (previous) {
-			await checked(instance.runtime, ["rm", "-rf", "--", previous], remaining())
+			await runRequiredCommand(instance.runtime, ["rm", "-rf", "--", previous], remaining())
 		}
 	}
 }
 
 // serialize commands on each sandbox
-export async function executeCommand(instance: Instance, command: Command): Promise<CommandResult> {
+export async function executeCommand(instance: SandboxRuntimeState, command: Command): Promise<CommandResult> {
 	if (instance.commands) {
 		throw new InspectionError("sandbox-busy", "Repository command is active")
 	}
@@ -53,7 +53,7 @@ export async function executeCommand(instance: Instance, command: Command): Prom
 			previous: instance.testCapture,
 		})
 		await replaceTestCapture(instance, command, capture, remaining)
-		const result = await exec(instance.runtime, argv, command, maxOutputBytes)
+		const result = await runCommand(instance.runtime, argv, command, maxOutputBytes)
 
 		// associate observation evidence with this command id
 		if (dir) {
@@ -62,7 +62,7 @@ export async function executeCommand(instance: Instance, command: Command): Prom
 			try {
 				// give the observer its own time. the command may have used all of its own
 				const budget = { signal: command.signal, timeoutMs: builtInLimits.observerMs }
-				const raw = await checked(
+				const raw = await runRequiredCommand(
 					instance.runtime,
 					["/opt/health-code/bin/node", "/opt/health-code/observe.mjs", dir, ...instance.hosts],
 					budget,

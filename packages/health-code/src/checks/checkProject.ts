@@ -30,7 +30,7 @@ import {
 	toRegistryLookupIssue,
 } from "../upgrades/parseRegistryVersions.ts"
 import { selectUpgrades } from "../upgrades/selectUpgrades.ts"
-import { toUpgradeInstallTimeout, untested } from "./confirmCheck.ts"
+import { toUntestedResult, toUpgradeInstallTimeout } from "./confirmCheck.ts"
 import { installDeclaredPackageManager, type PackageManagerSource } from "./installDeclaredPackageManager.ts"
 import { mergeTestInventory } from "./mergeTestInventory.ts"
 import { readObservation, unobserved } from "./readObservation.ts"
@@ -49,14 +49,19 @@ const projectSchema = z.object({
 	environment: z.array(z.string()),
 })
 const guest = ["node", "/opt/health-code/project.mjs"]
-export function pending(reason: string): Baseline {
-	const result = untested(reason)
+export function toUntestedBaseline(reason: string): Baseline {
+	const result = toUntestedResult(reason)
 	return { install: result, typecheck: result, tests: result }
 }
 
 export function skippedUpgrade(upgrade: Upgrade, reason: string, detail?: string): UpgradeReport {
-	const result = untested(reason)
-	return { ...upgrade, ...pending(reason), result: detail ? { ...result, detail } : result, observation: unobserved }
+	const result = toUntestedResult(reason)
+	return {
+		...upgrade,
+		...toUntestedBaseline(reason),
+		result: detail ? { ...result, detail } : result,
+		observation: unobserved,
+	}
 }
 
 export class NodeAdapter implements EcosystemAdapter {
@@ -314,7 +319,11 @@ export class NodeAdapter implements EcosystemAdapter {
 			stdoutTruncated: false,
 			stderrTruncated: false,
 		}
-		return { ...untested("command-timeout", [evidence]), detail: error.message, limitReached: error.limitReached }
+		return {
+			...toUntestedResult("command-timeout", [evidence]),
+			detail: error.message,
+			limitReached: error.limitReached,
+		}
 	}
 
 	// name the check's own limit when its command used all of it. a shorter window or an early stop names nothing here
@@ -322,10 +331,14 @@ export class NodeAdapter implements EcosystemAdapter {
 	private toCommandTimeout(stage: CheckStage, timeoutMs: number, evidence: Evidence): CheckResult {
 		const limitMs = this.context.stageLimitMs(stage)
 		if (timeoutMs < limitMs || evidence.durationMs < limitMs * 0.9) {
-			return untested("command-timeout", [evidence])
+			return toUntestedResult("command-timeout", [evidence])
 		}
 		const limitReached = toLimitReached({ limit: stage, value: limitMs, ranMs: evidence.durationMs })
-		return { ...untested("command-timeout", [evidence]), detail: toLimitReachedText(limitReached), limitReached }
+		return {
+			...toUntestedResult("command-timeout", [evidence]),
+			detail: toLimitReachedText(limitReached),
+			limitReached,
+		}
 	}
 
 	// apply and disclose the install policy chosen for the baseline
@@ -373,14 +386,14 @@ export class NodeAdapter implements EcosystemAdapter {
 	// select the typecheck mode detected in the project
 	async typecheck(): Promise<CheckResult> {
 		return this.project?.typecheck === "none"
-			? untested("no-tsconfig")
+			? toUntestedResult("no-tsconfig")
 			: (await this.check(["typecheck", this.project?.typecheck ?? "check"])).check
 	}
 
 	// run the declared test script with the selected inventory policy and the workspace report limit
 	async test(): Promise<CheckResult> {
 		if (!this.project?.testScript) {
-			return untested("missing-test-script")
+			return toUntestedResult("missing-test-script")
 		}
 
 		// add the inventory flag and any workspace report limit other than the default

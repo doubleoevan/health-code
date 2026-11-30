@@ -1,5 +1,5 @@
 import type { Command } from "../contracts.ts"
-import { buildGuestArguments, observe } from "./buildGuestArguments.ts"
+import { buildGuestArguments, observerScript } from "./buildGuestArguments.ts"
 
 const projectTool = "/opt/health-code/project.mjs"
 
@@ -45,7 +45,7 @@ export function buildTestCommand(options: { command: Command; dir?: string; id: 
 	// wrap the prepared command in observation and capture as requested
 	let { argv } = guest
 	if (dir) {
-		argv = ["bash", "-c", observe, "observe", dir, ...argv]
+		argv = ["bash", "-c", observerScript, "observe", dir, ...argv]
 	}
 
 	// Capture test evidence outside the project filesystem.

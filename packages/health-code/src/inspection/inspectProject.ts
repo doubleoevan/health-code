@@ -1,4 +1,4 @@
-import { NodeAdapter, pending, skippedUpgrade } from "../checks/checkProject.ts"
+import { NodeAdapter, skippedUpgrade, toUntestedBaseline } from "../checks/checkProject.ts"
 import { confirmBaselineTests } from "../checks/confirmCheck.ts"
 import { inspectUpgrade } from "../checks/inspectUpgrade.ts"
 import { preservePartialReport, retainCompletedChecks, type SpentWindow } from "../checks/preservePartialReport.ts"
@@ -13,24 +13,24 @@ export async function inspectProject({
 	context,
 	sandbox,
 	repository,
-	engine,
+	modelInspection,
 	previous,
 }: {
 	context: InspectionContext
 	sandbox: Sandbox
 	repository: InspectionReport["repository"]
-	engine?: ModelInspection
+	modelInspection?: ModelInspection
 	previous?: InspectionReport
 }): Promise<InspectionReport> {
 	// Establish independent project state for each verified checkout.
 	const adapter = new NodeAdapter(context, sandbox)
-	adapter.watchChecks = !!engine
+	adapter.watchChecks = !!modelInspection
 	const inspectionReport: InspectionReport = {
 		version: 1,
 		inspectionId: context.id,
 		repository,
 		packageManager: { reason: "project-not-detected" },
-		baseline: pending("not-run"),
+		baseline: toUntestedBaseline("not-run"),
 		selection: previous?.selection.selected.length
 			? { ...previous.selection, skipped: previous.selection.skipped.slice(0, -1) }
 			: {
@@ -72,43 +72,45 @@ export async function inspectProject({
 			inspectionReport.selection.omitted = []
 			return inspectionReport
 		}
-		engine?.restoreUpgrades(inspectionReport)
-		await engine?.captureUsage(
+		modelInspection?.restoreUpgrades(inspectionReport)
+		await modelInspection?.captureUsage(
 			adapter,
 			inspectionReport.selection.selected
-				.filter((upgrade) => !engine.reused.has(toUpgradeKey(upgrade)))
+				.filter((upgrade) => !modelInspection.reused.has(toUpgradeKey(upgrade)))
 				.map((upgrade) => upgrade.dependency),
 		)
 		inspectionReport.baseline.install = await adapter.installBaseline()
 
 		// capture installation evidence for baseline comparisons
-		if (engine) {
-			engine.baseInstall = adapter.lastObservation
-			engine.baseSize = await sizeBytes(adapter).catch(() => undefined)
+		if (modelInspection) {
+			modelInspection.baseInstall = adapter.lastObservation
+			modelInspection.baseSize = await sizeBytes(adapter).catch(() => undefined)
 		}
 		if (inspectionReport.baseline.install.status === "passed") {
 			inspectionReport.baseline.typecheck = await adapter.typecheck()
 			inspectionReport.baseline.tests = await confirmBaselineTests(await adapter.test(), () => adapter.test())
 
 			// retain baseline test coverage for independent patch checks
-			if (engine) {
-				engine.baseTests = adapter.lastObservation
-				engine.baselinePatchVerificationInputs = await readPatchVerificationInputs(adapter).catch(() => undefined)
+			if (modelInspection) {
+				modelInspection.baseTests = adapter.lastObservation
+				modelInspection.baselinePatchVerificationInputs = await readPatchVerificationInputs(adapter).catch(
+					() => undefined,
+				)
 			}
 		}
 
 		// size later checks and the Inspection's window from the Baseline
 		const targetEnd = context.finishBaseline(inspectionReport.baseline)
-		if (engine) {
-			engine.growWindow(context, targetEnd)
+		if (modelInspection) {
+			modelInspection.growWindow(context, targetEnd)
 		} else {
 			context.growWindow(targetEnd)
 		}
 
 		// Finish each upgrade and its optional adoption before starting the next.
-		await inspectSelected({ context, adapter, inspectionReport, sandbox, engine, previous })
+		await inspectSelected({ context, adapter, inspectionReport, sandbox, modelInspection, previous })
 	} catch (error) {
-		const window = toSpentWindow(context, Boolean(engine))
+		const window = toSpentWindow(context, Boolean(modelInspection))
 		preservePartialReport({ report: inspectionReport, error, activeUpgrade: context.upgradeId, window })
 	} finally {
 		// clear the upgrade identity before returning the partial report
@@ -129,14 +131,14 @@ async function inspectSelected({
 	adapter,
 	inspectionReport,
 	sandbox,
-	engine,
+	modelInspection,
 	previous,
 }: {
 	context: InspectionContext
 	adapter: NodeAdapter
 	inspectionReport: InspectionReport
 	sandbox: Sandbox
-	engine?: ModelInspection
+	modelInspection?: ModelInspection
 	previous?: InspectionReport
 }): Promise<void> {
 	// Require the original installation before running upgrade checks.
@@ -159,7 +161,7 @@ async function inspectSelected({
 		const completed = previous?.upgrades.find(
 			(item) => item.dependency === upgrade.dependency && item.to === upgrade.to && !item.coverage,
 		)
-		const cached = engine?.reused.get(context.upgradeId) ?? completed
+		const cached = modelInspection?.reused.get(context.upgradeId) ?? completed
 		if (cached) {
 			inspectionReport.upgrades.push(cached)
 			continue
@@ -184,9 +186,9 @@ async function inspectSelected({
 			adapter,
 			report,
 			baseline: inspectionReport.baseline,
-			afterInstall: engine ? () => engine.captureInstallation(adapter, report) : undefined,
+			afterInstall: modelInspection ? () => modelInspection.captureInstallation(adapter, report) : undefined,
 		})
-		await engine?.inspect(context, adapter, sandbox, inspectionReport, report)
+		await modelInspection?.inspect(context, adapter, sandbox, inspectionReport, report)
 	}
 }
 

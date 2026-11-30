@@ -160,7 +160,7 @@ export function isApplicationVariable(name: string): boolean {
 /**
  * Keeps DNS capture and trace files outside the repository user's reach.
  */
-export const observe = [
+export const observerScript = [
 	`set -eu
 dir="$1"; shift
 mkdir -m 700 "$dir"

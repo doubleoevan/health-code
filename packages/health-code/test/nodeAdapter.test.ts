@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url"
 import { inspectSandboxActivity } from "../guest/inspectSandboxActivity.ts"
 import { pageFileAndHookEntries } from "../guest/readPatchVerificationInputs.ts"
 import { readSystemCallLogLines } from "../guest/readSystemCallLogLines.ts"
-import { confirm } from "../src/checks/confirmCheck.ts"
+import { confirmAgainstBaseline } from "../src/checks/confirmCheck.ts"
 import type { CheckResult, Project } from "../src/contracts.ts"
 import { formatManifest } from "../src/patches/formatManifest.ts"
 import { maxSystemCallLogBytes } from "../src/sandbox/maxSystemCallLogBytes.ts"
@@ -274,7 +274,7 @@ test("repeated npm failures match across log timestamps", async () => {
 	const passed: CheckResult = { status: "passed", evidence: [] }
 
 	// compare the same error from two log files
-	const result = await confirm(failure("2026-11-23T21_31_25_884Z"), passed, async () =>
+	const result = await confirmAgainstBaseline(failure("2026-11-23T21_31_25_884Z"), passed, async () =>
 		failure("2026-11-23T21_31_40_112Z"),
 	)
 	assert.equal(result.status, "failed")
@@ -299,8 +299,8 @@ test("opaque baseline and non-reproducing failures remain untested", async () =>
 	const passed: CheckResult = { status: "passed", evidence: [] }
 
 	// keep opaque or transient failures untested
-	assert.equal((await confirm(failed, failed, async () => failed)).status, "untested")
-	assert.equal((await confirm(failed, passed, async () => passed)).status, "untested")
+	assert.equal((await confirmAgainstBaseline(failed, failed, async () => failed)).status, "untested")
+	assert.equal((await confirmAgainstBaseline(failed, passed, async () => passed)).status, "untested")
 })
 
 test("Git shorthand is never treated as a registry dependency", () =>
@@ -337,7 +337,7 @@ test("Bun workspace resolutions use the workspace name from the lockfile", () =>
 test("an opaque first failure does not confirm a named failure on retry", async () => {
 	const failed: CheckResult = { status: "failed", failingTests: [], evidence: [] }
 	const retry: CheckResult = { ...failed, failingTests: [{ workspace: ".", file: "index.test.ts", name: "named" }] }
-	const result = await confirm(failed, { status: "passed", evidence: [] }, async () => retry)
+	const result = await confirmAgainstBaseline(failed, { status: "passed", evidence: [] }, async () => retry)
 	assert.equal(result.status, "untested")
 })
 

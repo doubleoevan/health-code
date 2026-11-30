@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { inspectSandboxActivity } from "../guest/inspectSandboxActivity.ts"
 import type { Observation } from "../src/index.ts"
 import { buildGuestArguments } from "../src/sandbox/buildGuestArguments.ts"
-import { executeCommand, type Instance } from "../src/sandbox/executeCommand.ts"
+import { executeCommand, type SandboxRuntimeState } from "../src/sandbox/executeCommand.ts"
 
 test("uses resolved descriptor targets for writes through symlinks", () => {
 	const result = inspectSandboxActivity(
@@ -237,8 +237,15 @@ test("an install with 250 writes keeps all its findings through the observer rep
 				stderrTruncated: false,
 			}
 		},
-	} as unknown as Instance["runtime"]
-	const instance: Instance = { runtime, locked: true, updating: false, commands: 0, hosts: [], observations: new Map() }
+	} as unknown as SandboxRuntimeState["runtime"]
+	const instance: SandboxRuntimeState = {
+		runtime,
+		locked: true,
+		updating: false,
+		commands: 0,
+		hosts: [],
+		observations: new Map(),
+	}
 	const result = await executeCommand(instance, { argv: ["npm", "install"], timeoutMs: 60_000, observe: true })
 
 	// keep every write in a reply past 64 KiB

@@ -1,6 +1,6 @@
 import { posix } from "node:path"
 import type { CheckResult, CommandResult, Evidence } from "../contracts.ts"
-import { untested } from "./confirmCheck.ts"
+import { toUntestedResult } from "./confirmCheck.ts"
 import { testInventorySummarySchema } from "./testInventorySummary.ts"
 
 function parseInventory(text: string): unknown {
@@ -34,7 +34,7 @@ export function mergeTestInventory({
 		if (check.status === "failed") {
 			return { ...check, inventoryUnavailable: "Test inventory incomplete" }
 		}
-		return untested("incomplete-test-report", [evidence])
+		return toUntestedResult("incomplete-test-report", [evidence])
 	}
 
 	// add file loading errors missing from the reported failures

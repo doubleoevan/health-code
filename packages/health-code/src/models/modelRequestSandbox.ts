@@ -11,7 +11,7 @@ import { bounded, checkOperation } from "../boundOperation.ts"
 import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
 import { builtInLimits } from "../limitSettings.ts"
-import type { Ledger } from "./modelBudget.ts"
+import type { ModelSpendLedger } from "./modelBudget.ts"
 
 type CallerModelRole = "releaseSummary" | "featureMatch"
 export type SandboxModelRoutes = Record<keyof InspectionModels, ModelRoute & { pricing: Pricing }>
@@ -110,7 +110,7 @@ export class ModelRequestSandboxAllocation {
 		allocated,
 	}: {
 		context: InspectionContext
-		ledger: Ledger
+		ledger: ModelSpendLedger
 		requestMicros: number
 
 		// Publish startup only after verifying the first route.
