@@ -431,11 +431,15 @@ test("workspaces run up to the vCPU count at once and merge every case in worksp
 test("a workspace's stderr reaches the caller as a bounded tail that still holds Bun's totals", () => {
 	const { directory, write, guest } = createMonorepo()
 	try {
-		// print 12 MiB of stderr from one workspace's test before Bun prints its totals
+		// print 12 MiB of stderr from one workspace's test before Bun prints its totals. write it synchronously, since
+		// Bun's buffered stderr drops and reorders writes behind a slow reader
 		const loudTest =
-			'test("speaks", () => {\n\tfor (let i = 0; i < 12 * 1024; i++) process.stderr.write("x".repeat(1023) + "\\n")\n})'
+			'test("speaks", () => {\n\tfor (let i = 0; i < 12 * 1024; i++) writeSync(2, "x".repeat(1023) + "\\n")\n})'
 		write("packages/loud/package.json", JSON.stringify({ name: "loud", scripts: { test: "bun test" } }))
-		write("packages/loud/loud.test.ts", `import { test } from "bun:test"\n${loudTest}\n`)
+		write(
+			"packages/loud/loud.test.ts",
+			`import { writeSync } from "node:fs"\nimport { test } from "bun:test"\n${loudTest}\n`,
+		)
 		write("packages/quiet/package.json", JSON.stringify({ name: "quiet", scripts: { test: "bun test" } }))
 		write("packages/quiet/quiet.test.ts", 'import { test } from "bun:test"\ntest("listens", () => {})\n')
 
