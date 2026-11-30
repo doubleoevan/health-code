@@ -103,6 +103,19 @@ test("Bun counts case failures separately from files which failed to load", () =
 	assert.throws(() => collectBunInventory(xml, stderr.replace("1 pass", "4 pass")))
 })
 
+test("Bun's GitHub Actions group markers leave file names and totals intact", () => {
+	// wrap the file's output in the markers Bun writes on a GitHub Actions runner
+	const xml =
+		'<testsuites tests="1"><testsuite name="ok.test.ts"><testcase file="ok.test.ts" name="ok"/></testsuite></testsuites>'
+	const stderr =
+		"::group::broken.test.ts:\n\n# Unhandled error between tests\n--------\nerror: Missing dependency\n::endgroup::\n\n 1 pass\n 1 fail\n 1 error\nRan 2 tests across 2 files. [6ms]\n::endgroup::\n"
+
+	// check that the file error names the file without the marker
+	const inventory = collectBunInventory(xml, stderr)
+	assert.deepEqual(inventory.testFileErrors, [{ file: "broken.test.ts", reason: "error: Missing dependency" }])
+	assert.equal(inventory.counts.passed, 1)
+})
+
 test("Bun adds a failure for a file that throws while loading but not for a module rejection", () => {
 	// record Bun 1.4's output for a missing module, a rejected promise at module scope and a failed case
 	const xml =

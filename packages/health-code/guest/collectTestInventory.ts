@@ -44,7 +44,9 @@ export function toInventory({ text, stderr, root }: { text: string; stderr: stri
 /**
  * Reconciles the Bun reporter with its separately reported file loading errors.
  */
-export function collectBunInventory(xml: string, stderr: string): TestInventory {
+export function collectBunInventory(xml: string, runnerStderr: string): TestInventory {
+	// drop the group markers Bun writes around each file on a GitHub Actions runner
+	const stderr = runnerStderr.replace(/^::endgroup::$/gm, "").replace(/^::group::/gm, "")
 	if (/<!DOCTYPE/i.test(xml)) {
 		throw new Error(guestFailureReasons.unexpectedReportDeclaration)
 	}
