@@ -1,19 +1,21 @@
 import type { EventEmitter } from "node:events"
-import { type InspectionReport, toRepositoryUrl, toUpgradeMenuReport } from "health-code"
+import { type InspectionReport, limitSettings, toRepositoryUrl, toUpgradeMenuReport, toUtcTime } from "health-code"
 import type { SiteEvent } from "../report.ts"
 import type { AdmissionRequest, LaunchService } from "./admitInspections.ts"
 import {
 	maxUpgradeMenuRequests,
+	minUpgradeMenuRequests,
 	toUpgradeMenuFailureMessage,
+	toUpgradeMenuRequestBudget,
 	upgradeMenuUnavailableMessage,
 } from "./buildUpgradeMenu.ts"
 import type { InspectionSource } from "./inspectionSource.ts"
 import { publishReport } from "./publishReport.ts"
-import { AdmissionError, type RepositoryHead, toUtcDay, toUtcTime, type Visitor } from "./recordAdmissions.ts"
+import { AdmissionError, type RepositoryHead, toUtcDay, type Visitor } from "./recordAdmissions.ts"
 import type { InspectionStore } from "./storeInspections.ts"
 import type { StartUpgradeMenuOptions } from "./storeUpgradeMenus.ts"
 
-// the builds allowed to wait for a free slot before a submission is refused
+// the builds allowed to wait for a free slot before a submission is rejected
 const maxWaitingBuilds = 8
 const savedUpgradeMenusMessage = "Saved upgrade menus stay open."
 
@@ -24,6 +26,9 @@ const headLookupRequests = 2
 const headLifetimeMs = 60000
 const maxSavedHeads = 500
 
+// a build's saved row, and whether it spends from the upgrade menu request budget
+type StartBuildOptions = Omit<StartUpgradeMenuOptions, "makeId"> & { isBudgeted?: boolean }
+
 /**
  * Builds upgrade menus in the server and reuses saved ones.
  */
@@ -31,7 +36,11 @@ export class UpgradeMenuBuilds {
 	private runningBuildCount = 0
 	private readonly waitingBuilds: (() => void)[] = []
 
-	// the GitHub requests admitted builds may still send, and the heads resolved in the last minute
+	// the builds waiting for an upgrade menu request budget, and the wakeups they wait on
+	private budgetWaitCount = 0
+	private readonly budgetWakeups: (() => void)[] = []
+
+	// the GitHub requests admitted builds can still send, and the heads resolved in the last minute
 	private pendingRequestCount = 0
 	private readonly heads = new Map<string, { head: RepositoryHead; expires: number }>()
 	constructor(
@@ -80,6 +89,7 @@ export class UpgradeMenuBuilds {
 			cacheKey: this.launch.toUpgradeMenuCacheKey(head),
 			identity,
 			day,
+			isBudgeted: true,
 		})
 	}
 
@@ -127,25 +137,87 @@ export class UpgradeMenuBuilds {
 		try {
 			return await this.resolveHead(repositoryUrl)
 		} finally {
-			this.pendingRequestCount -= headLookupRequests
+			this.releaseGithubRequests(headLookupRequests)
 		}
 	}
 
-	// keep the last requests of the hour for paid inspections, counting what admitted builds may still send
+	// return requests an admitted build or lookup held back and let the waiting builds try again
+	private releaseGithubRequests(requestCount: number): void {
+		this.pendingRequestCount -= requestCount
+		for (const wake of this.budgetWakeups.splice(0)) {
+			wake()
+		}
+	}
+
+	// keep the last requests of the hour for paid inspections, counting what admitted builds can still send
 	private requireGithubRequests(neededRequestCount: number): void {
+		const requestsAboveFloor = this.countRequestsAboveFloor()
+		if (requestsAboveFloor !== undefined && requestsAboveFloor < neededRequestCount) {
+			throw this.toPausedError()
+		}
+	}
+
+	// give a fresh build its share of the requests above the floor, so one repository cannot spend them all
+	private takeUpgradeMenuRequestBudget(): number | undefined {
+		const requestsAboveFloor = this.countRequestsAboveFloor()
+		const maxGithubRequests =
+			requestsAboveFloor === undefined ? maxUpgradeMenuRequests : toUpgradeMenuRequestBudget(requestsAboveFloor)
+		if (maxGithubRequests < minUpgradeMenuRequests) {
+			return undefined
+		}
+
+		// hold the share back until the build ends
+		this.pendingRequestCount += maxGithubRequests
+		return maxGithubRequests
+	}
+
+	// wait until admitted builds free their share or GitHub resets the count, and fail at the menu's deadline
+	private async waitForUpgradeMenuRequestBudget(deadline: number): Promise<number> {
+		this.budgetWaitCount++
+		try {
+			for (;;) {
+				const maxGithubRequests = this.takeUpgradeMenuRequestBudget()
+				if (maxGithubRequests !== undefined) {
+					return maxGithubRequests
+				}
+
+				// stop waiting at the deadline with the time the pause lifts
+				const now = Date.now()
+				if (now >= deadline) {
+					throw this.toPausedError()
+				}
+
+				// wake on a freed share, the reset or the deadline, whichever comes first
+				const wakeup = Promise.withResolvers<void>()
+				this.budgetWakeups.push(wakeup.resolve)
+				const wakeAt = Math.min(this.source.githubQuota?.()?.resetAt ?? deadline, deadline)
+				const timer = setTimeout(wakeup.resolve, Math.max(0, wakeAt - now))
+				await wakeup.promise
+				clearTimeout(timer)
+			}
+		} finally {
+			// leave the waiting builds' count when the build starts or fails
+			this.budgetWaitCount--
+		}
+	}
+
+	// count the GitHub requests left this hour above the floor, less what admitted builds can still send
+	private countRequestsAboveFloor(): number | undefined {
 		const githubQuota = this.source.githubQuota?.()
 		const githubQuotaFloor = this.launch?.settings.current.githubQuotaFloor
 		if (!githubQuota || githubQuotaFloor === undefined || githubQuota.resetAt <= Date.now()) {
-			return
+			return undefined
 		}
-
-		// pause fresh menus until GitHub resets the count
-		if (githubQuota.remaining - this.pendingRequestCount - neededRequestCount < githubQuotaFloor) {
-			const resetTime = toUtcTime(githubQuota.resetAt)
-			throw new AdmissionError(503, `New upgrade menus are paused until ${resetTime} UTC. ${savedUpgradeMenusMessage}`)
-		}
+		return githubQuota.remaining - this.pendingRequestCount - githubQuotaFloor
 	}
 
+	// pause fresh menus until GitHub resets the count
+	private toPausedError(): AdmissionError {
+		const resetTime = toUtcTime(this.source.githubQuota?.()?.resetAt ?? Date.now())
+		return new AdmissionError(503, `New upgrade menus are paused until ${resetTime}. ${savedUpgradeMenusMessage}`)
+	}
+
+	// check the operator's pause, the visitor's daily limit and the waiting builds
 	private requireCapacity(identity: Visitor, day: string): void {
 		// offer the sandbox listing while the operator has paused fresh menus
 		const { dailyVisitorUpgradeMenus, upgradeMenuConcurrency } = this.launch?.settings.current ?? {}
@@ -165,27 +237,24 @@ export class UpgradeMenuBuilds {
 			)
 		}
 
-		this.requireGithubRequests(maxUpgradeMenuRequests)
-
 		// refuse a submission when the waiting builds are at their limit
-		const buildCount = this.runningBuildCount + this.waitingBuilds.length
+		const buildCount = this.runningBuildCount + this.waitingBuilds.length + this.budgetWaitCount
 		if (buildCount >= (upgradeMenuConcurrency ?? 1) + maxWaitingBuilds) {
 			throw new AdmissionError(429, "The upgrade menu is busy. Try again in a minute.")
 		}
 	}
 
-	private startBuild(startOptions: Omit<StartUpgradeMenuOptions, "makeId">): { id: string; reused: boolean } {
+	private startBuild({ isBudgeted = false, ...startOptions }: StartBuildOptions): { id: string; reused: boolean } {
 		// hand a simultaneous submission the build that won the cache key
 		const startResult = this.store.upgradeMenus.start({ ...startOptions, makeId: this.store.makeId })
 		if (startResult.reused) {
 			return startResult
 		}
 
-		// count the fresh build, hold back the GitHub requests it may send and build in the background
+		// count the fresh build and build in the background
 		this.store.admission.count("menus", startOptions.day)
-		this.pendingRequestCount += maxUpgradeMenuRequests
 		const { repositoryUrl, revision } = startOptions
-		const build = this.build({ id: startResult.id, repositoryUrl, revision })
+		const build = this.build({ id: startResult.id, repositoryUrl, revision, isBudgeted })
 		void build.catch(() => console.error("An upgrade menu could not be saved."))
 		return startResult
 	}
@@ -194,10 +263,12 @@ export class UpgradeMenuBuilds {
 		id,
 		repositoryUrl,
 		revision,
+		isBudgeted,
 	}: {
 		id: string
 		repositoryUrl: string
 		revision?: string
+		isBudgeted: boolean
 	}): Promise<void> {
 		// save each event, then announce the change
 		const timeline: SiteEvent[] = []
@@ -206,14 +277,22 @@ export class UpgradeMenuBuilds {
 			this.store.append(id, event)
 			this.changes.emit(id)
 		}
+
+		// hold back the GitHub requests the build can send before any later submission counts them
+		const deadline = Date.now() + (this.source.upgradeMenuDurationMs ?? limitSettings.siteUpgradeMenuTime.defaultValue)
+		let maxGithubRequests = isBudgeted ? this.takeUpgradeMenuRequestBudget() : maxUpgradeMenuRequests
+		let hasSlot = false
 		try {
-			// wait for a free slot, then build the menu
+			// wait for a budget and a free slot, then build the menu
+			maxGithubRequests ??= await this.waitForUpgradeMenuRequestBudget(deadline)
 			await this.takeSlot()
+			hasSlot = true
 			const { maxUpgradeMenuResponseMiB, maxUpgradeMenuMemoryMiB } = this.launch?.settings.current ?? {}
 			const upgradeMenu = await this.source.upgradeMenu?.(repositoryUrl, {
 				revision,
 				maxRegistryResponseMiB: maxUpgradeMenuResponseMiB,
 				maxMemoryMiB: maxUpgradeMenuMemoryMiB,
+				maxGithubRequests,
 				onEvent,
 			})
 			if (!upgradeMenu) {
@@ -231,10 +310,18 @@ export class UpgradeMenuBuilds {
 		} catch (error) {
 			// let the next submission build again
 			this.store.upgradeMenus.release(id)
-			this.store.fail({ id, message: toUpgradeMenuFailureMessage(error), dispatched: true })
+			const message = error instanceof AdmissionError ? error.message : toUpgradeMenuFailureMessage(error)
+			this.store.fail({ id, message, dispatched: true })
 		} finally {
-			this.pendingRequestCount -= maxUpgradeMenuRequests
-			this.releaseSlot()
+			// return the budget a budgeted build held
+			if (isBudgeted) {
+				this.releaseGithubRequests(maxGithubRequests ?? 0)
+			}
+
+			// return the slot and announce the change
+			if (hasSlot) {
+				this.releaseSlot()
+			}
 			this.changes.emit(id)
 		}
 	}

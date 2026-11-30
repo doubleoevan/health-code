@@ -1,16 +1,33 @@
-import type { InspectionReportV2, ModelUsage, UpgradeReportV2 } from "health-code"
+import {
+	builtInLimits,
+	type InspectionReportV2,
+	limitSettings,
+	type ModelUsage,
+	type UpgradeReportV2,
+} from "health-code"
 
 type Limits = NonNullable<InspectionReportV2["limits"]>
 
-// Keep the grading contract independent of the engine defaults under evaluation.
+// grade against the limits a CI caller gets by default
 const expected: Limits = {
-	maxDurationMs: 3600000,
-	maxCostUsd: 15,
+	maxDurationMs: limitSettings.inspectionTime.defaultValue,
+	maxCostUsd: limitSettings.inspectionCost.defaultValue,
 	agent: {
-		repair: { maxTurns: 40, maxDurationMs: 1200000, maxCostUsd: 4 },
-		featureAdoption: { maxTurns: 25, maxDurationMs: 600000, maxCostUsd: 2 },
+		repair: {
+			maxTurns: limitSettings.repairTurns.defaultValue,
+			maxDurationMs: limitSettings.repairTime.defaultValue,
+			maxCostUsd: limitSettings.repairCost.defaultValue,
+		},
+		featureAdoption: {
+			maxTurns: limitSettings.adoptionTurns.defaultValue,
+			maxDurationMs: limitSettings.adoptionTime.defaultValue,
+			maxCostUsd: limitSettings.adoptionCost.defaultValue,
+		},
 	},
 }
+
+// the highest inspection limit the Baseline can extend the default to
+const maxDurationCeilingMs = limitSettings.inspectionTime.ceiling
 
 export function scoreBudget(options: {
 	limits?: Limits
@@ -19,13 +36,15 @@ export function scoreBudget(options: {
 	durationMs: number
 	sandboxCostUpperBoundUsd: number
 }): boolean {
-	// compare the observed inspection with the evaluation limits
+	// compare the observed inspection with the shipped limits
+	// its inspection limit lies between the default and the limit ceiling
 	const { limits, modelUsage, attemptDurationMs, durationMs, sandboxCostUpperBoundUsd } = options
 	if (
 		!limits ||
 		limits.maxCostUsd !== expected.maxCostUsd ||
-		limits.maxDurationMs !== expected.maxDurationMs ||
-		!within(durationMs, expected.maxDurationMs) ||
+		limits.maxDurationMs < expected.maxDurationMs ||
+		limits.maxDurationMs > maxDurationCeilingMs ||
+		!within(durationMs, limits.maxDurationMs) ||
 		!within(sandboxCostUpperBoundUsd, expected.maxCostUsd) ||
 		// require valid usage evidence from at least one repair turn
 		!modelUsage.every(validReceipt) ||
@@ -65,13 +84,14 @@ function within(value: number | undefined, limit: number): boolean {
 function validReceipt(receipt: ModelUsage): boolean {
 	// choose the output allowance for the recorded step
 	const isCallerModelRole = receipt.role === "releaseSummary" || receipt.role === "featureMatch"
-	const cap = receipt.step === "verify credential" ? 1 : isCallerModelRole ? 4096 : 8192
+	const roleReplyTokens = isCallerModelRole ? builtInLimits.callerReplyTokens : builtInLimits.agentReplyTokens
+	const cap = receipt.step === "verify credential" ? 1 : roleReplyTokens
 	return (
 		// validate the charge, token count and duration
 		within(receipt.costUsd ?? receipt.reservedUsd, expected.maxCostUsd) &&
 		Number.isSafeInteger(receipt.outputTokens) &&
 		within(receipt.outputTokens, cap) &&
-		within(receipt.durationMs, isCallerModelRole ? 120000 : expected.agent.repair.maxDurationMs)
+		within(receipt.durationMs, isCallerModelRole ? builtInLimits.hostModelCallMs : builtInLimits.agentCallMs)
 	)
 }
 

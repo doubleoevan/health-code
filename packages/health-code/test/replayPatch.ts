@@ -1,158 +1,54 @@
 import assert from "node:assert/strict"
-import type { CodeFeatureMatch, InspectionModels, UpgradeReportV2 } from "../src/agentContracts.ts"
+import type { CodeFeatureMatch, UpgradeReportV2 } from "../src/agentContracts.ts"
 import { NodeAdapter } from "../src/checks/checkProject.ts"
 import { InspectionContext } from "../src/collectEvents.ts"
-import type { CheckResult, InspectionReport } from "../src/contracts.ts"
+import { type CheckResult, type InspectionReport, PatchOutputTooLargeError } from "../src/contracts.ts"
 import { ModelInspection } from "../src/inspection/inspectModels.ts"
+import { limitSettings } from "../src/limitSettings.ts"
 import { evaluatePatch } from "../src/patches/evaluatePatch.ts"
+import { toPatchExportBytes } from "../src/patches/toPatchExportBytes.ts"
 import type { PatchEvidence, PatchVerificationInputs } from "../src/patches/verifyCandidate.ts"
 import { createFakeSandboxProvider } from "../src/sandbox/createFakeSandboxProvider.ts"
 import { registryHosts } from "../src/sandbox/networkPolicy.ts"
+import {
+	base,
+	failed,
+	fixtureModels,
+	green,
+	origin,
+	type PatchReplay,
+	scope,
+	toLinkedSources,
+	toOriginalTree,
+	toRefreshedVersions,
+	toRepairReply,
+	toReplayLimits,
+	typeError,
+} from "./patchReplayFixtures.ts"
 
-const base = "a".repeat(40)
-const oldTest = 'test("behavior", () => expect(api()).toBe("old"))'
-const green: CheckResult = { status: "passed", evidence: [] }
-
-// a typecheck whose error already exists on the original commit
-const typeError: CheckResult = {
-	status: "failed",
-	evidence: [],
-	failingTests: [{ workspace: ".", file: "other.ts", name: "TS2322: Type mismatch." }],
-}
-const failed: CheckResult = {
-	status: "failed",
-	evidence: [],
-	failingTests: [{ file: "widget.test.ts", workspace: ".", name: "behavior" }],
-	attempts: [
-		{ status: "failed", failingTests: [] },
-		{ status: "failed", failingTests: [] },
-	],
-}
-const origin = {
-	"package.json": '{"dependencies":{"widget":"1.0.0"}}',
-	"package-lock.json": "lock",
-	"index.ts": "const answer = oldApi()",
-	"widget.test.ts": oldTest,
-}
-const scope = { complete: true, findings: [], destinations: ["registry.npmjs.org"] }
-
-// select install and dependency changes for replay
-export type PatchReplay =
-	| "install-break"
-	| "type-errors"
-	| "new-type-error"
-	| "unresolved-lock"
-	| "new-test"
-	| "dependency"
-
-	// select dependencies that move together
-	| "linked"
-	| "linked-downgrade"
-	| "linked-duplicate"
-	| "linked-conflict"
-
-	// select unsafe dependency changes
-	| "undeclared"
-	| "new-hook"
-
-	// select the repair result or credential and network failure
-	| "passes"
-	| "repair"
-	| "test"
-	| "decline"
-	| "binding"
-	| "new-host"
-
-// identify replays that upgrade dependencies alongside the target
-function isLinkedReplay(mode: PatchReplay): boolean {
-	return mode.startsWith("linked")
-}
-
-// list the dependencies the fixture reply asks to change
-function toRequestedDependencies(mode: PatchReplay): { name: string; version: string; reason: string }[] {
-	if (isLinkedReplay(mode)) {
-		const version = mode === "linked-downgrade" ? "0.9.0" : "2.0.0"
-		const names = mode === "linked-duplicate" ? ["linked-a", "linked-a"] : ["linked-a", "linked-b"]
-		const linkedDependencies = names.map((name) => ({ name, version, reason: "Move with widget" }))
-
-		// list the target at its upgraded version alongside the linked set
-		return mode === "linked"
-			? [{ name: "widget", version: "2.0.0", reason: "Keep the target" }, ...linkedDependencies]
-			: linkedDependencies
-	}
-
-	// add a dependency the project does not declare
-	return ["dependency", "undeclared", "new-hook"].includes(mode)
-		? [{ name: "replacement", version: "2.0.0", reason: "Replace the removed module" }]
-		: []
-}
-
-// declare the linked dependencies only for their replays
-function toOriginalTree(mode: PatchReplay): typeof origin {
-	const linked = '{"dependencies":{"widget":"1.0.0","linked-a":"^1.0.0","linked-b":"^1.0.0"}}'
-	return isLinkedReplay(mode) ? { ...origin, "package.json": linked } : { ...origin }
-}
-
-// list versions after the requested dependency change
-function toRefreshedVersions(mode: PatchReplay): Record<string, string> {
-	return isLinkedReplay(mode) ? { "linked-a": "2.0.0", "linked-b": "2.0.0" } : { replacement: "2.0.0" }
-}
-
-// list versions before the linked upgrade
-function toLinkedSources(mode: PatchReplay): Record<string, Record<string, string>> {
-	return isLinkedReplay(mode) ? { "linked-a": { ".": "1.0.0" }, "linked-b": { ".": "1.0.0" } } : {}
-}
-
-// build the fixture model reply
-function repairReply(mode: PatchReplay): { text: string; modelId: string; inputTokens: number; outputTokens: number } {
-	// choose a production edit or a change to the test expectation
-	const change =
-		mode === "test"
-			? { file: "widget.test.ts", search: '"old"', replacement: '"new"' }
-			: { file: "index.ts", search: "oldApi()", replacement: "newApi()" }
-	return {
-		text: JSON.stringify({
-			reason: "Adapt the changed API",
-
-			// cite the behavior change when proposing a test edit
-			behaviorChange:
-				mode === "test"
-					? { source: "https://example.org/notes", quote: "api now returns new instead of old", symbol: "api" }
-					: undefined,
-			dependencies: toRequestedDependencies(mode),
-
-			// vary the proposed edit set to cover a declined repair and added coverage
-			edits:
-				mode === "decline"
-					? []
-					: mode === "new-test"
-						? [
-								change,
-								{
-									file: "added.test.ts",
-									contents:
-										'import { test, expect } from "bun:test"\ntest("new behavior", () => expect(newApi()).toBe("new"))',
-								},
-							]
-						: [change],
-		}),
-		modelId: "fixture",
-		inputTokens: 1,
-		outputTokens: 1,
-	}
-}
+/**
+ * Replays one Patch evaluation against an in-memory project and a simulated package manager. `toFlakyFile` names
+ * the test file a test run fails, if any.
+ */
 export async function replayPatch(
 	mode: PatchReplay,
-	adoption?: "simplify" | "decline" | "no-benefit",
+	{
+		adoption,
+		toFlakyFile,
+	}: {
+		adoption?: "simplify" | "decline" | "no-benefit"
+		toFlakyFile?: (context: InspectionContext) => string | undefined
+	} = {},
 ): Promise<{
 	report: UpgradeReportV2
 	starts: number
 	engine: ModelInspection
 	adapter: NodeAdapter
 	inspectionReport: InspectionReport
+	workingTreeReadCount: number
 }> {
 	// replay a repair reply and optionally a feature adoption reply
-	const reply = repairReply(mode)
+	const reply = toRepairReply(mode)
 	const provider = createFakeSandboxProvider({
 		commit: base,
 		commands: [],
@@ -183,12 +79,13 @@ export async function replayPatch(
 	const sandbox = await provider.createSandbox("fixture", { timeoutMs: 1000 })
 	await provider.setNetworkPolicy(sandbox, registryHosts, { timeoutMs: 1000 })
 	let restoredTip: string | undefined
+	let workingTreeReadCount = 0
 	const start = toOriginalTree(mode)
 	let tree: Record<string, string> = { ...start }
 	const history = new Map([[base, { ...tree }]])
 
 	// track edits separately from committed file snapshots
-	provider.patchWorkspace = async (_, request): Promise<string | null> => {
+	provider.patchWorkspace = async (_, request, operation): Promise<string | null> => {
 		switch (request.kind) {
 			case "verify":
 				assert.deepEqual(tree, history.get(request.tip))
@@ -200,6 +97,7 @@ export async function replayPatch(
 				tree = { ...history.get(request.tip) }
 				return null
 			case "read":
+				workingTreeReadCount += request.revision ? 0 : 1
 				return (request.revision ? history.get(request.revision) : tree)?.[request.file] ?? null
 
 			// stage edits in the in-memory tree
@@ -226,47 +124,18 @@ export async function replayPatch(
 
 			// export a fixture mailbox for the verified history
 			case "export":
+				if (mode === "oversized-patch") {
+					assert.equal(operation.maxOutputBytes, toPatchExportBytes(limitSettings.patchSize.defaultValue))
+					throw new PatchOutputTooLargeError()
+				}
 				return "From fixture\nSubject: [PATCH] verified\n"
 		}
 	}
 
-	// price the four model roles using the same fixture rates
-	const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, maxInputTokens: 32000 }
-	const route = {
-		protocol: "anthropic" as const,
-		baseUrl: "https://model.example/v1",
-		modelId: "fixture",
-		credential: { name: "stored", header: "x-api-key", valueTemplate: `\${credential}` },
-		pricing,
-	}
-
-	// reject unexpected requests to the host model
-	const host = {
-		model: {
-			modelId: "fixture",
-			specificationVersion: "v4" as const,
-			provider: "fixture",
-			supportedUrls: {},
-			async doStream(): Promise<never> {
-				throw Error("Unexpected host call")
-			},
-			async doGenerate(): Promise<never> {
-				throw Error("Unexpected host call")
-			},
-		},
-		pricing,
-	}
-	const models = {
-		releaseSummary: host,
-		featureMatch: host,
-		repair: route,
-		featureAdoption: route,
-	} satisfies InspectionModels
-
 	// connect the model engine and adapter to the fake sandbox
 	const options = { repositoryUrl: "https://github.com/example/project", sandboxProvider: provider }
 	const context = new InspectionContext(options)
-	const engine = new ModelInspection({ ...options, models })
+	const engine = new ModelInspection({ ...options, limits: toReplayLimits(mode), models: fixtureModels })
 	const adapter = new NodeAdapter(context, sandbox)
 	const sources = toLinkedSources(mode)
 	adapter.project = { manager: "npm", version: "1", sources, skipped: [], typecheck: "check", environment: [] }
@@ -368,12 +237,14 @@ export async function replayPatch(
 		return green
 	}
 	adapter.typecheck = async (): Promise<CheckResult> =>
-		mode === "type-errors" || mode === "new-type-error" ? typeError : green
+		["type-errors", "new-type-error", "cost-limit-after-turn", "turn-limit"].includes(mode) ? typeError : green
 
 	// return the test outcome and observed destinations for the current tree
+	let flakyFile: string | undefined
 	adapter.test = async (): Promise<CheckResult> => {
+		flakyFile = toFlakyFile?.(context) || undefined
 		adapter.lastObservation = mode === "new-host" ? { ...scope, destinations: ["registry.yarnpkg.com"] } : scope
-		return passes() ? green : failed
+		return passes() && !flakyFile ? green : failed
 	}
 	adapter.data = async (args): Promise<unknown> => {
 		// report the installed version for project discovery
@@ -388,9 +259,11 @@ export async function replayPatch(
 		}
 
 		// build the case inventory from the current tree
-		const cases: PatchVerificationInputs["cases"] = [["widget.test.ts", "behavior", passes() ? "passed" : "failed"]]
+		const cases: PatchVerificationInputs["cases"] = [
+			["widget.test.ts", "behavior", passes() && flakyFile !== "widget.test.ts" ? "passed" : "failed"],
+		]
 		if (tree["added.test.ts"]) {
-			cases.push(["added.test.ts", "new behavior", "passed"])
+			cases.push(["added.test.ts", "new behavior", flakyFile === "added.test.ts" ? "failed" : "passed"])
 		}
 		return { files: baseline.projectFilePaths, hooks, cases, testFileErrors: baseline.testFileErrors }
 	}
@@ -445,6 +318,7 @@ export async function replayPatch(
 		engine,
 		adapter,
 		inspectionReport,
+		workingTreeReadCount,
 		starts: engine.timeline.filter((event) => event.type === "sandbox.event" && event.action === "agent-started")
 			.length,
 	}

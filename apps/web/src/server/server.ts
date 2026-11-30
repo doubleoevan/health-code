@@ -1,6 +1,7 @@
 import { resolve } from "node:path"
 import { serveStatic } from "hono/bun"
 import { createSite } from "./createSite.tsx"
+import { listenForShutdown } from "./shutDownSite.ts"
 import { startInspections } from "./startInspections.ts"
 
 // Resolve the immutable asset manifest once for both startup and live requests.
@@ -17,16 +18,21 @@ function application(runtime: Awaited<ReturnType<typeof startInspections>>): Ret
 
 const runtime = await startInspections({
 	onConfigured: (ready) => {
+		configuredRuntime = ready
 		app = application(ready)
 	},
 })
+let configuredRuntime = runtime
 let app = application(runtime)
 
 // Resolve the active worker for each request while preserving open report streams.
-Bun.serve({
+const server = Bun.serve({
 	hostname: process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1",
 	port: runtime.port,
 	fetch: (request) => app.fetch(request),
 	idleTimeout: 60,
 })
 console.info(`Health Code listening on port ${runtime.port}`)
+
+// settle running Inspections before the platform stops the container
+listenForShutdown({ workers: () => [runtime.inspections, configuredRuntime.inspections], server })

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite"
+import { toUsageCosts, toUtcTime } from "health-code"
 import type { LaunchLimits } from "./launchLimits.ts"
 
 export type RepositoryHead = { repositoryId: string; revision: string; sizeKiB: number; canonicalUrl?: string }
@@ -25,13 +26,13 @@ export function toUtcDay(now = Date.now()): string {
 }
 
 /**
- * Formats a time as its UTC hour and minute.
+ * Says when GitHub's rate limit lifts, without naming the token it limits.
  */
-export function toUtcTime(time: number): string {
-	return new Date(time).toISOString().slice(11, 16)
+export function toRateLimitMessage(retryAt: number): string {
+	return `GitHub is limiting requests until ${toUtcTime(retryAt)}. Try again then.`
 }
 
-// the daily cap a refusal counts against, and whether the page offers a sandbox listing instead
+// the daily limit a rejection counts against, and whether the page offers a sandbox listing instead
 type AdmissionErrorOptions = { cap?: "visitorHits" | "budgetHits"; shouldOfferSandboxListing?: boolean }
 
 export class AdmissionError extends Error {
@@ -87,7 +88,7 @@ export function migrateAdmissions(database: Database): void {
 }
 export class AdmissionLedger {
 	constructor(private readonly database: Database) {
-		// Index outstanding holds and settled days independently, including on existing volumes.
+		// Index outstanding reservations and settled days independently, including on existing volumes.
 		database.exec(
 			"CREATE INDEX IF NOT EXISTS admission_unsettled ON admissions(settled,hold) WHERE settled IS NULL; CREATE INDEX IF NOT EXISTS admission_settlement ON admissions(settledDay,settled); CREATE TABLE IF NOT EXISTS joined_inspections(id TEXT PRIMARY KEY);",
 		)
@@ -160,7 +161,7 @@ export class AdmissionLedger {
 			.get(key)?.id
 	}
 
-	// Carry unsettled holds across UTC budget windows.
+	// Carry unsettled reservations across UTC budget days.
 	liability(day: string): number {
 		return (
 			this.database
@@ -176,7 +177,7 @@ export class AdmissionLedger {
 		return Math.max(0, limits.dailyVisitorInspections - admissionCount)
 	}
 
-	// Enforce the visitor quota and the shared daily budget.
+	// Enforce the visitor quota and the shared daily cost budget.
 	checkAllowance(identity: Visitor, limits: LaunchLimits, day: string): void {
 		if (this.countRemainingInspections(identity, limits, day) === 0) {
 			throw new AdmissionError(429, "Your daily inspection allowance is used. It resets at 00:00 UTC.", {
@@ -241,7 +242,7 @@ export class AdmissionLedger {
 			.immediate()
 	}
 
-	// Release the hold when verification stops before paid work.
+	// Release the reservation when verification stops before paid work.
 	release(id: string): void {
 		this.database
 			.query("UPDATE admissions SET settled=0, settledDay=date('now'),model=0,sandbox=0 WHERE id=? AND settled IS NULL")
@@ -319,7 +320,7 @@ export class AdmissionLedger {
 			.run(
 				Math.ceil(usage.totalUpperBoundUsd * 1e6),
 				Math.ceil(usage.modelCostUsd * 1e6),
-				Math.ceil(usage.runtimes.reduce((sum, item) => sum + item.upperBoundUsd, 0) * 1e6),
+				Math.ceil(toUsageCosts(usage).sandboxUsd * 1e6),
 				id,
 			)
 	}

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto"
 import { type Command, type CommandResult, InspectionError, type Observation, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { buildTestCommand } from "./buildTestCommand.ts"
 import { checked, exec, type Runtime, remainingOperation } from "./requestRuntime.ts"
+
+// the largest observer reply, which holds up to 2,000 findings for each channel
+const maxObserverReplyBytes = 8 * 1024 * 1024
 
 export type Instance = {
 	runtime: Runtime
@@ -56,12 +60,13 @@ export async function executeCommand(instance: Instance, command: Command): Prom
 			const missing: Observation = { complete: false, reason: "Installation observer unavailable", findings: [] }
 			let evidence = { connections: missing, files: missing }
 			try {
-				const budget = remaining()
+				// give the observer its own time. the command may have used all of its own
+				const budget = { signal: command.signal, timeoutMs: builtInLimits.observerMs }
 				const raw = await checked(
 					instance.runtime,
 					["/opt/health-code/bin/node", "/opt/health-code/observe.mjs", dir, ...instance.hosts],
 					budget,
-					true,
+					{ isFullOutputRequired: true, maxBytes: maxObserverReplyBytes },
 				)
 				evidence = JSON.parse(raw)
 			} catch {

@@ -1,9 +1,10 @@
 import type { InspectionOptionsV2, InspectionReportV2 } from "../agentContracts.ts"
 import { InspectionError, type InspectionOptions, type InspectionReport, type Upgrade } from "../contracts.ts"
+import { mebibyte } from "../limitSettings.ts"
 import type { ModelRequestSandboxInspectionReport, ModelRequestSandboxOptions } from "../models/modelRequestSandbox.ts"
 import { readOwnProperty } from "../readOwnProperty.ts"
 import { toTargetRejection, toUpgradeKind } from "../upgrades/checkUpgradeTarget.ts"
-import { mebibyte } from "../upgrades/readBoundedJson.ts"
+import { toRegistryRecordBound } from "../upgrades/fetchRegistryVersions.ts"
 import type { MinimumReleaseAge } from "../upgrades/readCommittedReleaseAge.ts"
 import type { LockedDependencies } from "../upgrades/readLockedDependencies.ts"
 import type { UnreadableRepository } from "../upgrades/readRepositoryFiles.ts"
@@ -168,11 +169,12 @@ export async function listUpgrades({ order, search, ...options }: ListUpgradesOp
 		)
 		const selection = selectUpgrades({ sources, skipped: lockedDependencies.skipped }, versions, 0)
 
-		// name the limit that each oversized registry response passed
-		const sizeLimit = toSizeLimit(options.limits?.maxRegistryResponseBytes ?? 0)
-		const oversizedSkips = oversizedPackageNames.map(
-			(name) => `${name}: registry response is over the ${sizeLimit} limit`,
-		)
+		// name the bound that each oversized registry record passed
+		const { maxRegistryResponseBytes } = options.limits ?? {}
+		const oversizedSkips = oversizedPackageNames.map((name) => {
+			const bound = toRegistryRecordBound(name, { releaseAge, maxRegistryResponseBytes })
+			return `${name}: registry record is too large to read, over the ${toSizeLimit(bound)} limit`
+		})
 		return {
 			repository,
 			packageManager,

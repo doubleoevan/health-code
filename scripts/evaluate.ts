@@ -1,6 +1,6 @@
-import { createSandboxProvider, inspectRepository } from "health-code"
+import { createSandboxProvider, inspectRepository, readInspectionLimits } from "health-code"
 import { openBaseline } from "./evaluateBaseline.ts"
-import { evaluateUpgrade, upgradeCaseIds } from "./evaluateUpgrade.ts"
+import { evaluateUpgrade, toTestsStepDurationsMs, upgradeCaseIds } from "./evaluateUpgrade.ts"
 
 async function evaluateBaseline(record: boolean, signal: AbortSignal): Promise<void> {
 	// load the baseline case and select its recording mode
@@ -9,17 +9,12 @@ async function evaluateBaseline(record: boolean, signal: AbortSignal): Promise<v
 	const started = Date.now()
 
 	// inspect the test inventory with upgrades disabled
-	const sandboxProvider = createSandboxProvider({ memoryMib: 8192, revision: fixture.commit })
+	const sandboxProvider = createSandboxProvider({ revision: fixture.commit })
 	const report = await inspectRepository({
 		repositoryUrl: fixture.repositoryUrl,
 		signal,
 		sandboxProvider,
-		limits: {
-			maxUpgrades: 0,
-			maxDurationMs: 3600000,
-			maxCostUsd: 15,
-			timeouts: { tests: 300000, install: 600000, typecheck: 600000 },
-		},
+		limits: { ...readInspectionLimits(process.env), maxUpgrades: 0 },
 		applicationEnvironment: "empty",
 		includeTestInventory: true,
 		onEvent(event) {
@@ -53,6 +48,7 @@ async function evaluateBaseline(record: boolean, signal: AbortSignal): Promise<v
 			verdict: null,
 			referenceDiff: null,
 			durationMs: Date.now() - started,
+			testsStepDurationsMs: toTestsStepDurationsMs(report.timeline),
 			costUpperBoundUsd: sandboxProvider.estimateMaxCost(Date.now() - started),
 		}),
 	)

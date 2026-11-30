@@ -1,13 +1,14 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
-import type { ModelRequestSandboxInspectionReport } from "health-code"
+import { InspectionError, type ModelRequestSandboxInspectionReport, readSandboxSize } from "health-code"
 import { z } from "zod"
 import { type InspectOptions, inspectWithAccount } from "./inspectWithAccount.ts"
 import { openPullRequest, type RunCommand } from "./openPullRequest.ts"
 import { parseJson } from "./parseJson.ts"
 import { type PersonalProvider, personalProvider } from "./personalModelRequestSandboxes.ts"
 import { accountToken, readGithubToken, requireSettings } from "./readEnvironmentSettings.ts"
+import { recordSpend, writeZeroSpend } from "./recordSpend.ts"
 import { selectCheckTarget } from "./selectCheckTarget.ts"
 import { toEventLine } from "./toEventLine.ts"
 import { UserError } from "./userError.ts"
@@ -25,8 +26,9 @@ type CheckArguments = {
 	isUpgradeOnly: boolean
 }
 
-// the file that holds a check's Inspection Report
-const inspectionReportFilename = "inspection-report.json"
+// the files that hold a check's Inspection Report and what it spent
+export const inspectionReportFilename = "inspection-report.json"
+export const inspectionSpendFilename = "inspection-spend.json"
 
 // the arguments shown for an invalid command
 export const checkUsage =
@@ -56,8 +58,13 @@ export async function checkRepository(
 	const checkArguments = readCheckArguments(args)
 	requireSettings(environment)
 
-	// decide what to test from GitHub and the registry before any sandbox exists
+	// write a spend file that counts nothing until a repository runtime exists
 	const { repositoryUrl, revision, dependency, to, output } = checkArguments
+	const spendFile = join(output, inspectionSpendFilename)
+	await mkdir(output, { recursive: true })
+	writeZeroSpend(spendFile)
+
+	// decide what to test from GitHub and the registry before any sandbox exists
 	const target = await selectCheckTarget({
 		repositoryUrl,
 		revision,
@@ -74,8 +81,15 @@ export async function checkRepository(
 		await rm(join(checkArguments.output, inspectionReportFilename), { force: true })
 		return { isComplete: target.isComplete }
 	}
-	const provider = sandboxProvider ?? (await personalProvider(accountToken(environment)))
+
+	// open the account's provider and apply the upgrade-only limit
+	const provider =
+		sandboxProvider ??
+		(await personalProvider({ token: accountToken(environment), size: readSandboxSize(environment) }))
 	const limits = { ...target.choice.limits, ...(checkArguments.isUpgradeOnly && { maxFeatureMatches: 0 }) }
+
+	// record what the Inspection spends from the moment its repository runtime exists
+	const spendRecorder = recordSpend({ file: spendFile, provider })
 
 	// print step and sandbox progress without command output
 	const inspect = (choice: Partial<InspectOptions>): Promise<ModelRequestSandboxInspectionReport> =>
@@ -83,7 +97,7 @@ export async function checkRepository(
 			{
 				...choice,
 				repositoryUrl: checkArguments.repositoryUrl,
-				sandboxProvider: provider,
+				sandboxProvider: spendRecorder.provider,
 				applicationEnvironment: checkArguments.applicationEnvironment,
 				signal,
 				onEvent: (event) => {
@@ -91,10 +105,17 @@ export async function checkRepository(
 						log(toEventLine(event))
 					}
 				},
+				onUsage: spendRecorder.onUsage,
 			},
 			environment,
 		)
-	const report = await inspect({ ...target.choice, limits })
+
+	// record the spend on every exit, including an Inspection that throws
+	const report = await inspect({ ...target.choice, limits }).catch((error: unknown) => {
+		spendRecorder.finish(error instanceof InspectionError ? error.runtimeUsage : undefined)
+		throw error
+	})
+	spendRecorder.finish(report.runtimeUsage)
 
 	// save the complete evidence beside each replayable patch
 	await mkdir(checkArguments.output, { recursive: true })

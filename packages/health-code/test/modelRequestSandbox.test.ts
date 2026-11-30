@@ -90,7 +90,7 @@ test("one opening is shared and unaffordable or expired work creates no model re
 	await assert.rejects(modelRequestSandbox.ready(starting), /budget/)
 	assert.deepEqual(provider.modelRequestSandboxEvents, [])
 
-	// Reserve the two-minute runtime and its cleanup grace only once.
+	// Reserve the two-minute runtime and its cleanup reserve only once.
 	ledger.remainingMicros = 100000
 	await Promise.all([modelRequestSandbox.ready(starting), modelRequestSandbox.ready(starting)])
 	assert.equal(provider.modelRequestSandboxEvents.length, 1)
@@ -126,9 +126,9 @@ test("verified startup delivers its event beyond the provider opening deadline",
 	assert.deepEqual(delivered, [modelRequestSandbox.name])
 })
 
-test("model request sandbox calls receive 120 seconds or the shorter inspection work window", async () => {
+test("model request sandbox calls receive five minutes or the shorter inspection work window", async () => {
 	for (const [timeLeft, expected] of [
-		[200000, 120000],
+		[400000, 300000],
 		[18000, 18000],
 	] as const) {
 		const ledger: Ledger = { end: Date.now() + timeLeft, remainingMicros: 100000, usage: [] }
@@ -150,7 +150,7 @@ test("model request sandbox calls receive 120 seconds or the shorter inspection 
 	}
 })
 
-test("runtime accounting prices overlaps independently and withholds an unconfirmed total", () => {
+test("runtime accounting prices overlaps independently and leaves out an unconfirmed total", () => {
 	const meter = new RuntimeMeter()
 	meter.start("repository", "repo", () => 0.2)
 	meter.start("modelRequestSandbox", "sibling", () => 0.05)

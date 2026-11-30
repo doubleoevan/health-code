@@ -60,9 +60,9 @@ export class ReleaseFeatureCache {
 	}
 }
 
-// the upstream lookups one hour allows. each reads at most eight release pages, so 500 leave paid inspections
+// the upstream lookups one hour allows. each reads at most 16 release pages, so 250 leave paid inspections
 // at least 1,000 of the token's 5,000 hourly points
-const maxHourlyLoads = 500
+const maxHourlyLoads = 250
 const hourMs = 3600000
 
 function canRetain(preview: UpgradeFeatures, key: string): boolean {

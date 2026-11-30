@@ -1,12 +1,39 @@
-import { toRepositoryUrl } from "health-code"
+import {
+	builtInLimits,
+	readBoundedBytes,
+	readGithubRateLimit,
+	requestWithHeaderTimeout,
+	toRepositoryUrl,
+} from "health-code"
 import licenses from "spdx-license-list"
+import { type GithubReadCache, maxRecordBytes, requestWithEtag } from "./cacheGithubReads.ts"
 import { type InspectionSource, SiteError } from "./inspectionSource.ts"
-import { AdmissionError, type RepositoryHead } from "./recordAdmissions.ts"
+import { AdmissionError, type RepositoryHead, toRateLimitMessage } from "./recordAdmissions.ts"
 
-export function createRepositoryLookup(
-	token?: string,
-	request: typeof fetch = fetch,
-): Pick<InspectionSource, "verify" | "license" | "resolve" | "githubQuota"> {
+// give GitHub a minute for the whole answer
+const answerTimeoutMs = 60_000
+
+// end a head lookup, every hop included, before the server's 60 second idle timeout drops the visitor's connection
+const defaultResolveTimeoutMs = 45_000
+const unavailableMessage = "GitHub could not verify the repository right now. Please try again."
+
+/**
+ * Reads repository records, branch heads and licenses from GitHub with the site's token, conditionally when the cache
+ * holds an earlier answer.
+ */
+export function createRepositoryLookup({
+	token,
+	request = fetch,
+	cache,
+	headerTimeoutMs = builtInLimits.githubRequestMs,
+	resolveTimeoutMs = defaultResolveTimeoutMs,
+}: {
+	token?: string
+	request?: typeof fetch
+	cache?: GithubReadCache
+	headerTimeoutMs?: number
+	resolveTimeoutMs?: number
+} = {}): Pick<InspectionSource, "verify" | "license" | "resolve" | "githubQuota"> {
 	// the requests GitHub last said this token has left, and when the count resets
 	let quota: { remaining: number; resetAt: number } | undefined
 	function recordQuota(response: Response): void {
@@ -17,15 +44,22 @@ export function createRepositoryLookup(
 		}
 	}
 
-	async function metadata(url: string): Promise<Response> {
+	// time each request to its headers, and leave the body to the answer's own time limit
+	const requestWithinHeaderTime = ((url: string | URL | Request, init?: RequestInit): Promise<Response> =>
+		requestWithHeaderTimeout({ request, url, init, headerTimeoutMs, answerTimeoutMs })) as typeof fetch
+
+	async function metadata(url: string, signal?: AbortSignal): Promise<Response> {
 		// Follow repository renames only within the authenticated GitHub API origin.
 		const headers = { Accept: "application/vnd.github+json", ...(token ? { Authorization: `Bearer ${token}` } : {}) }
-		const signal = AbortSignal.timeout(10000)
 		for (let hop = 0; hop < 4; hop++) {
-			// Keep one timeout across the entire redirect chain.
-			const response = await request(url, { headers, redirect: "manual", signal }).catch(() => null)
+			const response = await requestWithEtag({
+				cache,
+				request: requestWithinHeaderTime,
+				url,
+				init: { headers, redirect: "manual", signal },
+			}).catch(() => null)
 			if (!response) {
-				throw new SiteError("GitHub could not verify the repository right now. Please try again.")
+				throw new SiteError(unavailableMessage)
 			}
 			recordQuota(response)
 			if (![301, 302, 307, 308].includes(response.status)) {
@@ -51,9 +85,11 @@ export function createRepositoryLookup(
 		githubQuota: () => quota,
 		async resolve(repositoryUrl): Promise<RepositoryHead> {
 			const url = endpoint(repositoryUrl)
+			const signal = AbortSignal.timeout(resolveTimeoutMs)
 
 			// Check fresh repository visibility before cache lookup.
-			const response = await metadata(url)
+			const response = await metadata(url, signal)
+			throwIfRateLimited(response)
 			if (!response.ok) {
 				await response.body?.cancel()
 				if (response.status === 404) {
@@ -65,7 +101,7 @@ export function createRepositoryLookup(
 			}
 
 			// Require public metadata and a nonnegative GitHub size.
-			const repo = await response.json()
+			const repo = await readJson(response)
 			if (
 				repo.private !== false ||
 				repo.visibility !== "public" ||
@@ -79,14 +115,15 @@ export function createRepositoryLookup(
 			}
 
 			// Resolve the actual default branch before cache lookup, including on hits.
-			const branch = await metadata(`${url}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`)
+			const branch = await metadata(`${url}/git/ref/heads/${encodeURIComponent(repo.default_branch)}`, signal)
+			throwIfRateLimited(branch)
 			if (!branch.ok) {
 				await branch.body?.cancel()
 				throw new SiteError("GitHub could not verify the current commit.")
 			}
 
 			// Accept only the full commit hash returned by GitHub.
-			const revision = (await branch.json()).object?.sha
+			const revision = (await readJson(branch)).object?.sha
 			if (typeof revision !== "string" || !/^[a-f0-9]{40}$/.test(revision)) {
 				throw new SiteError("GitHub returned an invalid revision.")
 			}
@@ -111,7 +148,7 @@ export function createRepositoryLookup(
 			}
 
 			// require an explicitly public repository before inspection
-			const repository = await response.json()
+			const repository = await readJson(response)
 			if (repository.private !== false || (repository.visibility !== undefined && repository.visibility !== "public")) {
 				throw new SiteError("This repository must be public before Health Code can inspect it.")
 			}
@@ -139,12 +176,38 @@ export function createRepositoryLookup(
 			}
 
 			// accept only known licenses with osi approval
-			const id: unknown = (await response.json()).license?.spdx_id
+			const id: unknown = (await readJson(response)).license?.spdx_id
 			if (typeof id !== "string" || !Object.hasOwn(licenses, id)) {
 				return null
 			}
 			return licenses[id]?.osiApproved ? id : null
 		},
+	}
+}
+
+// read a JSON answer up to its size, inside the answer's time limit
+// biome-ignore lint/suspicious/noExplicitAny: GitHub's answers are checked field by field after parsing
+async function readJson(response: Response): Promise<any> {
+	// treat a missing, oversized, late or malformed answer as GitHub being unavailable
+	try {
+		const bytes = response.body && (await readBoundedBytes(response.body, maxRecordBytes))
+		if (!bytes) {
+			throw new Error("GitHub sent no answer or one past its size limit")
+		}
+
+		// parse the answer the callers check field by field
+		return JSON.parse(new TextDecoder().decode(bytes))
+	} catch {
+		throw new SiteError(unavailableMessage)
+	}
+}
+
+// stop the lookup with the time GitHub's rate limit lifts, when GitHub names one
+function throwIfRateLimited(response: Response): void {
+	const retryAt = readGithubRateLimit(response)?.retryAt
+	if (retryAt !== undefined) {
+		void response.body?.cancel()
+		throw new AdmissionError(503, toRateLimitMessage(retryAt))
 	}
 }
 

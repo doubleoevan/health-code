@@ -1,8 +1,9 @@
 import { type AgentRole, agentRoleLabels } from "../agentContracts.ts"
-import { bounded } from "../collectEvents.ts"
+import { bounded } from "../boundOperation.ts"
 import { InspectionError } from "../contracts.ts"
 import type { ModelInspection } from "../inspection/inspectModels.ts"
-import { agentOutputTokens, type attemptBudget, paidRequest } from "../models/modelBudget.ts"
+import { builtInLimits } from "../limitSettings.ts"
+import { type attemptBudget, paidRequest } from "../models/modelBudget.ts"
 import { editToolBytes } from "./proposeEdits.ts"
 import type { PatchEvidence } from "./verifyCandidate.ts"
 
@@ -31,7 +32,10 @@ export async function requestAgentTurn({
 
 	// cap verification and generation by the attempt and inspection deadlines
 	const operation = {
-		timeoutMs: Math.max(1, Math.min(120000, budget.end - Date.now(), engine.ledger.end - Date.now())),
+		timeoutMs: Math.max(
+			1,
+			Math.min(builtInLimits.credentialSessionMs, budget.end - Date.now(), engine.ledger.end - Date.now()),
+		),
 		signal: context.options.signal,
 		cleanupDeadline: context.end,
 	}
@@ -69,7 +73,7 @@ export async function requestAgentTurn({
 				modelId: route.modelId,
 				pricing: route.pricing,
 				prompt,
-				output: agentOutputTokens,
+				output: builtInLimits.agentReplyTokens,
 				toolBytes: editToolBytes,
 				signal: step.signal,
 				send: (op) => session.generate(prompt, op),

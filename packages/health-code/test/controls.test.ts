@@ -88,7 +88,7 @@ test("resolves the commit once when a branch moves after acquisition", async () 
 		commands: [
 			{
 				argv: ["node", "/opt/health-code/project.mjs", "detect"],
-				result: { exitCode: 1, stderr: "Unsupported project" },
+				result: { exitCode: 1, stderr: "Unsupported or missing package manifest" },
 			},
 		],
 	}
@@ -107,7 +107,7 @@ test("resolves the commit once when a branch moves after acquisition", async () 
 
 	// verify the report retains the originally acquired commit
 	assert.equal(report.repository.commit, fixtureCommit)
-	assert.deepEqual(report.packageManager, { reason: "Unsupported project" })
+	assert.deepEqual(report.packageManager, { reason: "Unsupported or missing package manifest" })
 })
 
 test("unavailable repository releases its sandbox before any repository code executes", async () => {

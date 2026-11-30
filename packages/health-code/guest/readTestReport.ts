@@ -2,39 +2,25 @@ import { existsSync, readFileSync, statSync } from "node:fs"
 import { isAbsolute, relative } from "node:path"
 import { XMLParser } from "fast-xml-parser"
 import type { TestFailure } from "../src/contracts.ts"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
+import { limitSettings } from "../src/limitSettings.ts"
 import { decodeXmlText, jsonCaseName, xmlCaseName } from "../src/patches/testCaseName.ts"
 import { readText, workspaceDirectories } from "./readProjectFiles.ts"
+import type { ResolvedTestCommand, TestRunner } from "./resolveTestCommand.ts"
 
 export const reportPath = ".health-code/test-results"
+
+// the capture filesystem every report of a protected run shares, and the largest report read
+export const testCaptureBytes = limitSettings.workspaceReportSize.ceiling
 
 // the bundle uploaded next to the project tool
 const nodeReporter = "/opt/health-code/nodeTestReporter.mjs"
 
-// the flags that leave the reporter and the loaded modules unchanged
-const nodeTestFlag = /^--(?:test-(?:concurrency|timeout)=\d+|test-force-exit|experimental-[\w-]+)$/
-
-/**
- * Recognizes scripts whose last command runs Node's test runner directly or through tsx.
- */
-export function isNodeTestScript(script: string): boolean {
-	// read the last command's arguments
-	const [runner, ...args] = toLastCommand(script)
-		.replace(/\s--import(?:=|\s+)tsx(?=\s)/, "")
-		.split(/\s+/)
-
-	// allow only the runner, known flags and test files
-	return (
-		(runner === "tsx" || runner === "node") &&
-		args.includes("--test") &&
-		args.every((arg) => arg === "--test" || nodeTestFlag.test(arg) || /^["']?[\w.@*][\w./@*-]*["']?$/.test(arg))
-	)
-}
-
 /**
  * Adds the JSON reporter to Node's test runner through its environment.
  */
-export function reporterEnvironment(script: string, path = reportPath): NodeJS.ProcessEnv {
-	if (!isNodeTestScript(script)) {
+export function reporterEnvironment(command: ResolvedTestCommand, path = reportPath): NodeJS.ProcessEnv {
+	if (command.kind !== "runner" || command.runner !== "node") {
 		return {}
 	}
 
@@ -48,25 +34,20 @@ export function reporterEnvironment(script: string, path = reportPath): NodeJS.P
 	return { NODE_OPTIONS: [process.env.NODE_OPTIONS, ...options].filter(Boolean).join(" ") }
 }
 
-// package managers append arguments to the last command in a script
-function toLastCommand(script: string): string {
-	return /[;|<>`$\n]/.test(script) ? "" : (script.split("&&").at(-1)?.trim() ?? "")
-}
-
-export function reporterArguments(script: string, path = reportPath): string[] {
-	const command = toLastCommand(script)
-	if (!/^(?:bun test|vitest(?: run)?|jest)(?:\s+[\w./=-]+)*$/.test(command)) {
+/**
+ * Chooses the runner's machine-readable reporter arguments. Node's runner takes its reporter from the environment.
+ */
+export function reporterArguments(command: ResolvedTestCommand, path = reportPath): string[] {
+	if (command.kind !== "runner") {
 		return []
 	}
-
-	// choose the runner's supported machine-readable reporter
-	if (command.startsWith("bun test")) {
-		return ["--reporter=junit", `--reporter-outfile=${path}`]
+	const reporters: Record<TestRunner, string[]> = {
+		bun: ["--reporter=junit", `--reporter-outfile=${path}`],
+		jest: ["--json", `--outputFile=${path}`, "--runInBand"],
+		vitest: ["--run", "--reporter=json", `--outputFile=${path}`],
+		node: [],
 	}
-	if (command.startsWith("jest")) {
-		return ["--json", `--outputFile=${path}`, "--runInBand"]
-	}
-	return ["--run", "--reporter=json", `--outputFile=${path}`]
+	return reporters[command.runner]
 }
 
 type Suite = {
@@ -112,27 +93,27 @@ function xmlFailures(suites: XmlSuite[], structured: boolean): TestFailure[] {
 	return failures
 }
 export function readTestReport(
-	script: string,
+	command: ResolvedTestCommand,
 	protectedReport = false,
 ): {
 	complete: boolean
 	granularity: "case" | "exit"
 	failures: TestFailure[]
 } {
-	// use exit status for scripts without structured reporters
-	if (!reporterArguments(script).length && !isNodeTestScript(script)) {
+	// use exit status for scripts without structured reporters. workspace runs leave one merged JSON report
+	if (command.kind === "exit") {
 		return { complete: true, granularity: "exit", failures: [] }
 	}
 	const path = protectedReport ? "/inspection-report" : reportPath
-	if (!existsSync(path) || statSync(path).size > 16 * 1024 * 1024) {
+	if (!existsSync(path) || statSync(path).size > testCaptureBytes) {
 		return { complete: false, granularity: "case", failures: [] }
 	}
 
 	// parse the bounded report using its detected format
-	const text = protectedReport ? readFileSync(path, "utf8") : readText(path)
+	const text = protectedReport ? readFileSync(path, "utf8") : readText(path, testCaptureBytes)
 	if (text.trimStart().startsWith("<")) {
 		if (/<!DOCTYPE/i.test(text)) {
-			throw new Error("Unsupported report declaration")
+			throw new Error(guestFailureReasons.unsupportedReportDeclaration)
 		}
 		const xml = new XMLParser({
 			ignoreAttributes: false,
@@ -144,7 +125,7 @@ export function readTestReport(
 		// require a suite list before accepting xml results
 		const suites = xml.testsuites?.testsuite ?? xml.testsuite
 		if (!Array.isArray(suites)) {
-			throw new Error("Invalid test report")
+			throw new Error(guestFailureReasons.invalidTestReport)
 		}
 		return { complete: true, granularity: "case", failures: scopeFailures(xmlFailures(suites, protectedReport)) }
 	}
@@ -155,7 +136,7 @@ export function readTestReport(
 function jsonFailures(text: string, structured: boolean): TestFailure[] {
 	const json = JSON.parse(text)
 	if (!Array.isArray(json.testResults)) {
-		throw new Error("Invalid test report")
+		throw new Error(guestFailureReasons.invalidTestReport)
 	}
 	const failures: TestFailure[] = []
 	for (const suite of json.testResults as Suite[]) {

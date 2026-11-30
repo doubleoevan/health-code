@@ -19,6 +19,10 @@ test("a saved model request sandbox startup is shown once in the sandbox event l
 	const html = renderToStaticMarkup(createElement(Timeline, { id: "recorded", live: false, events: [event] }))
 	expect(html.split(detail)).toHaveLength(3)
 
+	// check that a class sizes the list numbers. the hosted security policy forbids inline styles
+	expect(html).toContain('class="timeline history digits-1"')
+	expect(html).not.toContain("style=")
+
 	// Replay the original action and detail from an earlier saved Inspection.
 	const historical: SiteEvent = {
 		...event,

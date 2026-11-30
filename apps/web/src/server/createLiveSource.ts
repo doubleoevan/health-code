@@ -4,14 +4,28 @@ import {
 	type InspectionOptionsV2,
 	type InspectionReportV2,
 	inspectRepository,
+	limitSettings,
+	readLimitSettings,
+	readLimitValues,
 	readModelRoutes,
+	readSandboxSize,
 	readUpgradeFeatures,
 	reconcileSandboxes,
 } from "health-code"
 import { buildUpgradeMenuInProcess } from "./buildUpgradeMenu.ts"
+import type { GithubReadCache } from "./cacheGithubReads.ts"
 import type { InspectionSource } from "./inspectionSource.ts"
 
 import { createRepositoryLookup } from "./verifyRepository.ts"
+
+// the site's Inspection and upgrade menu limits, each read with its default and limit ceiling
+const siteLimitNames = [
+	"siteInspectionTime",
+	"siteInspectionCost",
+	"siteRepairCost",
+	"siteAdoptionCost",
+	"siteUpgradeMenuTime",
+] as const
 
 function toInspectionLimit(value: string | undefined, fallback: number): number {
 	const parsed = value === undefined ? fallback : Number(value)
@@ -31,7 +45,13 @@ export function isReplayEnabled(environment: NodeJS.ProcessEnv): boolean {
 
 export function createLiveSource(
 	environment: NodeJS.ProcessEnv,
-	inspect: (options: InspectionOptionsV2) => Promise<InspectionReportV2> = inspectRepository,
+	{
+		inspect = inspectRepository,
+		githubReads,
+	}: {
+		inspect?: (options: InspectionOptionsV2) => Promise<InspectionReportV2>
+		githubReads?: GithubReadCache
+	} = {},
 ): InspectionSource<{ report: InspectionReportV2 }> {
 	// require live credentials and a deployment namespace before accepting work
 	const token = environment.RUNTA_TOKEN
@@ -50,13 +70,30 @@ export function createLiveSource(
 		featureAdoption,
 	}
 
-	// configure per-inspection spend, duration and upgrade limits
-	const sandboxProvider = createSandboxProvider({ deployment, token, memoryMib: 8192 })
+	// create the sandbox provider at the configured size
+	const sandboxProvider = createSandboxProvider({ deployment, token, ...readSandboxSize(environment) })
+
+	// read the site, check and workspace report limits. the Baseline can extend the inspection limit up to its limit ceiling
+	const site = readLimitValues(environment, siteLimitNames)
+	const checks = readLimitSettings(environment, [
+		"install",
+		"typecheck",
+		"tests",
+		"repairTime",
+		"adoptionTime",
+		"workspaceReportSize",
+	])
+	const sizedDurationMs = { defaultMs: site.siteInspectionTime, ceilingMs: limitSettings.siteInspectionTime.ceiling }
 	const limits = {
 		maxUpgrades: toInspectionLimit(environment.HEALTH_CODE_MAX_UPGRADES, 2),
-		maxDurationMs: toInspectionLimit(environment.HEALTH_CODE_MAX_DURATION_MS, 1800000),
-		maxCostUsd: toInspectionLimit(environment.HEALTH_CODE_MAX_COST_USD, 5),
-		agent: { repair: { maxCostUsd: 2 }, featureAdoption: { maxCostUsd: 1 } },
+		sizedDurationMs,
+		maxCostUsd: site.siteInspectionCost,
+		timeouts: { install: checks.install, typecheck: checks.typecheck, tests: checks.tests },
+		maxWorkspaceReportBytes: checks.workspaceReportSize,
+		agent: {
+			repair: { maxCostUsd: site.siteRepairCost, maxDurationMs: checks.repairTime },
+			featureAdoption: { maxCostUsd: site.siteAdoptionCost, maxDurationMs: checks.adoptionTime },
+		},
 	}
 	if (!Number.isSafeInteger(limits.maxUpgrades)) {
 		throw new Error("Expected a whole-number upgrade limit")
@@ -71,11 +108,22 @@ export function createLiveSource(
 	// bind github lookup and sandbox recovery to the hosted deployment
 	const firstSeen = new Map<string, number>()
 	return {
-		...createRepositoryLookup(githubToken),
+		...createRepositoryLookup({ token: githubToken, cache: githubReads }),
 		features: (upgrade) => readUpgradeFeatures(upgrade, { githubToken }),
 		upgradeMenu: (repositoryUrl, { onEvent, ...upgradeMenuOptions }) =>
-			buildUpgradeMenuInProcess({ request: { repositoryUrl, githubToken, ...upgradeMenuOptions }, onEvent }),
-		maxDurationMs: limits.maxDurationMs,
+			buildUpgradeMenuInProcess({
+				request: {
+					repositoryUrl,
+					githubToken,
+					maxDurationMs: site.siteUpgradeMenuTime,
+					githubCachePath: toCachePath(githubReads),
+					...upgradeMenuOptions,
+				},
+				onEvent,
+			}),
+		upgradeMenuDurationMs: site.siteUpgradeMenuTime,
+		maxDurationMs: sizedDurationMs.ceilingMs,
+		estimateMaxCost: (durationMs) => sandboxProvider.estimateMaxCost(durationMs),
 		async recover(options): Promise<number> {
 			await reconcileSandboxes({ deployment, token, liveInspectionIds: new Set(), firstSeen, ...options })
 			return firstSeen.size
@@ -83,7 +131,7 @@ export function createLiveSource(
 		async inspect(
 			repositoryUrl,
 			onEvent,
-			{ revision, settings, signal, reuseUpgrade, mode, upgrade } = {},
+			{ revision, settings, signal, reuseUpgrade, mode, upgrade, onUsage } = {},
 		): Promise<{ report: InspectionReportV2 }> {
 			const report = await inspect({
 				repositoryUrl,
@@ -100,15 +148,22 @@ export function createLiveSource(
 							maxUpgrades: settings.maxUpgrades,
 							maxCostUsd: settings.maxCostUsd,
 							agent: {
-								repair: { maxCostUsd: settings.repairUsd },
-								featureAdoption: { maxCostUsd: settings.adoptionUsd },
+								repair: { ...limits.agent.repair, maxCostUsd: settings.repairUsd },
+								featureAdoption: { ...limits.agent.featureAdoption, maxCostUsd: settings.adoptionUsd },
 							},
 						}
 					: limits,
 				onEvent,
+				onUsage,
 				models,
 			})
 			return { report }
 		},
 	}
+}
+
+// share the cache's database file with the upgrade menu process. an in-memory database stays in this process
+function toCachePath(cache: GithubReadCache | undefined): string | undefined {
+	const path = cache?.database.filename
+	return path && path !== ":memory:" ? path : undefined
 }

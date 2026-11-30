@@ -64,7 +64,7 @@ test("attempt caps and a lost receipt retain the reserved charge", async () => {
 			role: "repair",
 			step: "repair",
 			modelId: "model",
-			pricing: { inputUsdPerMillion: 4, outputUsdPerMillion: 20, maxInputTokens: 1024 },
+			pricing: { inputUsdPerMillion: 4, outputUsdPerMillion: 20, maxInputTokens: 4096 },
 			prompt: "hello",
 			output: 2048,
 			send: async () => ({ text: "unused", modelId: "model" }),
@@ -101,6 +101,30 @@ test("Bun counts case failures separately from files which failed to load", () =
 	assert.equal(inventory.counts.failed, 0)
 	assert.deepEqual(inventory.testFileErrors, [{ file: "broken.test.ts", reason: "error: Missing dependency" }])
 	assert.throws(() => collectBunInventory(xml, stderr.replace("1 pass", "4 pass")))
+})
+
+test("Bun adds a failure for a file that throws while loading but not for a module rejection", () => {
+	// record Bun 1.4's output for a missing module, a rejected promise at module scope and a failed case
+	const xml =
+		'<testsuites tests="2"><testsuite name="ok.test.ts" file="ok.test.ts"><testcase file="ok.test.ts" name="ok"/><testcase file="ok.test.ts" name="bad"><failure message="bad"/></testcase></testsuite></testsuites>'
+	const errors = [
+		"load.test.ts:\n\n# Unhandled error between tests\n-----\nerror: Cannot find module './missing-module.ts' from 'load.test.ts'\n-----\n\n",
+		"modreject.test.ts:\n\n# Unhandled error between tests\n-----\nerror: module rejection\n      at modreject.test.ts:2:20\n-----\n\n",
+		"ok.test.ts:\nerror: bad\n(fail) bad [0.04ms]\n\n",
+	].join("\n")
+	const stderr = `${errors} 1 pass\n 2 fail\n 2 errors\nRan 3 tests across 3 files. [2.00ms]\n`
+
+	// accept the two errors that added one failure between them
+	const inventory = collectBunInventory(xml, stderr)
+	assert.deepEqual(inventory.counts, { passed: 1, failed: 1, skipped: 0, todo: 0 })
+	assert.deepEqual(
+		inventory.testFileErrors.map(({ file }) => file),
+		["load.test.ts", "modreject.test.ts"],
+	)
+
+	// reject a failure total below the failed cases or past one failure for each error
+	assert.throws(() => collectBunInventory(xml, stderr.replace("2 fail", "0 fail")), /Bun totals disagree/)
+	assert.throws(() => collectBunInventory(xml, stderr.replace("2 fail", "4 fail")), /Bun totals disagree/)
 })
 
 test("test edits preserve existing assertions and identify a single changed expectation", async () => {
@@ -169,6 +193,40 @@ test("test edits preserve existing assertions and identify a single changed expe
 	assert.throws(() => reviewTestEdit(before, before + '\ntest("empty",()=>{})'))
 })
 
+test("test edits inside describe blocks follow the same rules", async () => {
+	const { reviewTestEdit } = await import("../src/patches/reviewTestEdit.ts")
+	const citation = { symbol: "read", quote: "read now returns new, not old" }
+	const review = (before: string, after: string): ReturnType<typeof reviewTestEdit> =>
+		reviewTestEdit({ before, after, citation })
+	const namedTest = 'it("renders", () => { expect(read()).toEqual("old") })'
+	const block = `describe("widget", () => { ${namedTest} })`
+
+	// accept one changed literal and one added case inside a block, at any depth
+	assert.deepEqual(review(block, block.replace('"old"', '"new"')), { kind: "expectation", name: "renders" })
+	const added = block.replace(namedTest, `${namedTest}\nit("sizes", () => expect(size()).toBe(2))`)
+	assert.deepEqual(review(block, added), { kind: "coverage", names: ["sizes"] })
+	const nested = `describe("outer", () => { beforeEach(() => reset())\n${block} })`
+	assert.deepEqual(review(nested, nested.replace('"old"', '"new"')), { kind: "expectation", name: "renders" })
+
+	// reject a renamed block, a changed hook and a skipped case
+	const outside = /must stay inside one named test/
+	assert.throws(() => review(block, block.replace('"widget"', '"gadget"').replace('"old"', '"new"')), outside)
+	assert.throws(() => review(nested, nested.replace("reset()", "reset(1)")), outside)
+	assert.throws(
+		() => review(block, block.replace('it("renders"', 'it.skip("renders"').replace('"old"', '"new"')),
+		outside,
+	)
+
+	// reject a hook added inside a block and a case removed from one, with the same message
+	assert.throws(() => review(block, block.replace(namedTest, `beforeEach(() => reset())\n${namedTest}`)), outside)
+	const pair = block.replace(namedTest, `${namedTest}\nit("sizes", () => expect(size()).toBe(2))`)
+	assert.throws(() => review(pair, block), outside)
+
+	// reject a test title that repeats in another block
+	const repeated = `${block}\ndescribe("gadget", () => { ${namedTest} })`
+	assert.throws(() => review(repeated, repeated.replace('"old"', '"new"')), /repeats/)
+})
+
 test("a repair can move a mocked path within the upgraded package", async () => {
 	const { reviewTestEdit } = await import("../src/patches/reviewTestEdit.ts")
 	const before = `vi.mock("@novnc/novnc/lib/rfb.js", () => ({ default: class {} }))
@@ -180,7 +238,7 @@ test("existing", () => { expect(read()).toEqual("old") })`
 	assert.equal(review("novnc/lib/rfb.js", "novnc", "@novnc/novnc"), "mock")
 
 	// keep other modules, factories, assertions and adoptions locked
-	assert.throws(() => review("@novnc/novnc/lib/rfb.js", "@novnc/novnc-other", "@novnc/novnc"), /structure|literal/)
+	assert.throws(() => review("@novnc/novnc/lib/rfb.js", "@novnc/novnc-other", "@novnc/novnc"), /one named test/)
 	assert.throws(() => review("@novnc/novnc/lib/rfb.js", "./local", "@novnc/novnc"))
 	assert.throws(() => review("class {}", "null", "@novnc/novnc"))
 	assert.throws(() => review("vi.mock", "vi.unmock", "@novnc/novnc"))

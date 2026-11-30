@@ -195,8 +195,7 @@ export function Timeline({
 				<>
 					<h2>Inspection log</h2>
 					<ol
-						className={live ? "timeline rolling" : "timeline history"}
-						style={{ paddingInlineStart: `${String(events.length).length + 2}ch` }}
+						className={`timeline ${live ? "rolling" : "history"} digits-${Math.min(String(events.length).length, 6)}`}
 						ref={list}
 						onScroll={(event) => {
 							const element = event.currentTarget

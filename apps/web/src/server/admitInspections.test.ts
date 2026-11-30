@@ -14,7 +14,11 @@ import { identifyVisitor, verifyAdmin, verifyChallenge } from "./verifyVisitor.t
 
 test("atomic admission shares pending work and enforces separate network and browser quotas", () => {
 	const store = new InspectionStore(":memory:")
-	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100", HEALTH_CODE_DAILY_DEMO_LIMIT: "1" })
+	const limits = toLaunchLimits({
+		HEALTH_CODE_DAILY_COST_USD: "100",
+		HEALTH_CODE_DAILY_DEMO_LIMIT: "1",
+		HEALTH_CODE_MAX_COST_USD: "5",
+	})
 	const now = Date.now()
 	const day = new Date(now).toISOString().slice(0, 10)
 
@@ -44,7 +48,7 @@ test("atomic admission shares pending work and enforces separate network and bro
 
 test("missing receipts retain a reservation across midnight and settlement runs once", () => {
 	const store = new InspectionStore(":memory:")
-	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "5" })
+	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "5", HEALTH_CODE_MAX_COST_USD: "5" })
 	const head = { repositoryId: "1", sizeKiB: 1, revision: "a".repeat(40) }
 
 	// Keep yesterday's reservation outstanding while another visitor submits today.
@@ -309,9 +313,10 @@ test("admission resolves the current public commit even when its cache key exist
 	let size = 102400
 	let visible = true
 	let throttled = false
-	const lookup = createRepositoryLookup(
-		undefined,
-		Object.assign(
+
+	// answer the head, visibility and throttling from the values above
+	const lookup = createRepositoryLookup({
+		request: Object.assign(
 			async (input: RequestInfo | URL) => {
 				if (String(input).includes("/git/ref/heads/")) {
 					return Response.json({ object: { sha: revision } })
@@ -331,9 +336,17 @@ test("admission resolves the current public commit even when its cache key exist
 			},
 			{ preconnect: fetch.preconnect },
 		),
-	)
+	})
 	const store = new InspectionStore(":memory:")
-	const launch = new LaunchService({ HEALTH_CODE_CONCURRENCY: "0", HEALTH_CODE_DAILY_COST_USD: "20" }, true)
+	const launch = new LaunchService(
+		{
+			HEALTH_CODE_CONCURRENCY: "0",
+			HEALTH_CODE_DAILY_COST_USD: "20",
+			HEALTH_CODE_MAX_REPO_MIB: "100",
+			HEALTH_CODE_MAX_COST_USD: "5",
+		},
+		true,
+	)
 	const inspections = new Inspections(store, { ...createReplaySource(), ...lookup }, 2, launch)
 	await inspections.start()
 
@@ -419,7 +432,7 @@ test("queued visitors see their FIFO position after a disconnect and a worker re
 	// Compare the initial frame with a fresh subscription after the first claim.
 	assert.match(await position(0), /event: position\ndata: 2/)
 	launch.settings.current.concurrency = 1
-	await worker.reap()
+	await worker.sweep()
 	assert.equal(store.state(first.id), "running")
 	assert.match(await position(0), /event: position\ndata: 1/)
 

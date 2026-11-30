@@ -111,7 +111,7 @@ function toSummary(decision: Decision): string {
 
 function toNoteSentence(note: ReportDecision["note"]): string {
 	if (note === "cap") {
-		return "This week's spending cap is reached."
+		return "The weekly cost cap is reached."
 	}
 	return note === "status-copy"
 		? "Its upgrade was already inspected, so the new head gets the earlier status."
@@ -174,9 +174,11 @@ async function readFailedRunCandidate(payload: unknown, client: GithubClient): P
 	}
 
 	// match the head commit and the repository of each pull request github lists for the commit
-	const answer = await client.get(`/commits/${headCommit}/pulls?per_page=100`)
-	const pullRequests = Array.isArray(answer.body) ? answer.body : []
-	const pullRequest = pullRequests.find((item) => {
+	const listing = await client.getAll(`/commits/${headCommit}/pulls?per_page=100`)
+	if (!listing.items) {
+		throw new UserError(`GitHub answered ${listing.status} to the pull requests of a commit. Run the job again.`)
+	}
+	const pullRequest = listing.items.find((item) => {
 		// keep an open pull request of this repository
 		const isOpenHead = readProperty(item, "state") === "open" && readProperty(item, "head", "sha") === headCommit
 		const repository = readProperty(item, "head", "repo", "full_name")
@@ -226,8 +228,8 @@ async function decide({
 		return toNone(pathReason)
 	}
 
-	// stop at the week's cap
-	if ((await readWeekSpend(client, now)) >= settings.weeklyCapUsd) {
+	// stop at the weekly cost cap
+	if ((await readWeekSpend(client, now)) >= settings.weeklyCostCapUsd) {
 		return { outcome: "report", note: "cap", ...selectedUpgrade }
 	}
 	return { outcome: "inspect", ...selectedUpgrade, movedWith }
@@ -284,12 +286,14 @@ async function readRedReason({
 	return failedNames.some((name) => baseChecks.has(name)) ? "base-fails" : "no-base-result"
 }
 
-// ponytail: read the first 100 check runs of a commit. page through them if a repository has more
+// read every check run of a commit
 async function readChecks(client: GithubClient, commit: string): Promise<Map<string, string>> {
-	const answer = await client.get(`/commits/${commit}/check-runs?per_page=100&filter=latest`)
-	const checkRuns = readProperty(answer.body, "check_runs")
-	if (answer.status !== 200 || !Array.isArray(checkRuns)) {
-		throw new UserError(`GitHub answered ${answer.status} to the checks of a commit. Run the job again.`)
+	const listing = await client.getAll(`/commits/${commit}/check-runs?per_page=100&filter=latest`, (body) =>
+		readProperty(body, "check_runs"),
+	)
+	const checkRuns = listing.items
+	if (!checkRuns) {
+		throw new UserError(`GitHub answered ${listing.status} to the checks of a commit. Run the job again.`)
 	}
 
 	const checks = new Map<string, string>()

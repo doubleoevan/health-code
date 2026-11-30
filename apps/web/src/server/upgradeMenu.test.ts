@@ -63,7 +63,7 @@ test("browse an inspected upgrade menu, choose one release and reopen its licens
 		const reportPage = await (await app.request(`/r/${result.id}`)).text()
 		expect(reportPage).toContain(`<a href="/r/${upgradeMenu.id}"><span aria-hidden="true">← `)
 
-		// A later report that withholds downloads must preserve the published patch reference.
+		// A later report that publishes no downloads must preserve the published patch reference.
 		const other = store.enqueue(repositoryUrl, store.choice(result.id))
 		store.finish(other, publishReport(checked, null))
 

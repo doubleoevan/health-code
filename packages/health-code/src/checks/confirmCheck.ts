@@ -97,6 +97,43 @@ export async function confirm(
 }
 
 /**
+ * Runs failed Baseline tests once more and keeps as Baseline failures only the identified tests that fail in both runs.
+ */
+export async function confirmBaselineTests(
+	first: CheckResult,
+	retry: () => Promise<CheckResult>,
+): Promise<CheckResult> {
+	if (first.status !== "failed") {
+		return first
+	}
+
+	// keep the first run when the second gives no comparable answer or either run names no test
+	const second = await retry()
+	const attempts = [first, second].map(toAttempt)
+	const evidence = [...first.evidence, ...second.evidence]
+	const hasUnnamedFailure = second.status === "failed" && (!first.failingTests.length || !second.failingTests.length)
+	if (second.status === "untested" || hasUnnamedFailure) {
+		return { ...first, evidence, attempts }
+	}
+
+	// count a test that fails in exactly one of the two runs as flaky
+	const secondKeys = new Set(second.status === "failed" ? second.failingTests.map(toTestFailureKey) : [])
+	const failingTests = first.failingTests.filter((test) => secondKeys.has(toTestFailureKey(test)))
+	const repeatedKeys = new Set(failingTests.map(toTestFailureKey))
+	const unconfirmedFailures = [
+		...first.failingTests,
+		...(second.status === "failed" ? second.failingTests : []),
+	].filter((test) => !repeatedKeys.has(toTestFailureKey(test)))
+	const unconfirmedTests = [...new Map(unconfirmedFailures.map((test) => [toTestFailureKey(test), test])).values()]
+
+	// pass a Baseline whose failures were all flaky
+	const rerunFields = { attempts, unconfirmedTests, ...(second.inventory && { inventory: second.inventory }) }
+	return failingTests.length
+		? { status: "failed", evidence, failingTests, ...rerunFields }
+		: { status: "passed", evidence, ...rerunFields }
+}
+
+/**
  * Passes a check whose every failure also occurs in the Baseline.
  */
 export function excludeBaselineFailures(check: CheckResult, baseline: CheckResult): CheckResult {

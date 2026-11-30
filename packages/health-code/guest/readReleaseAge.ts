@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import type { PackageManager } from "../src/contracts.ts"
+import { builtInLimits } from "../src/limitSettings.ts"
 import { type ReleaseAge, readBunReleaseAge, toReleaseAge } from "../src/upgrades/readCommittedReleaseAge.ts"
 import { readText } from "./readProjectFiles.ts"
 
@@ -53,7 +54,11 @@ function toNames(output: string): unknown {
 
 function readConfig(manager: PackageManager, args: string[]): string {
 	try {
-		return execFileSync(manager, ["config", "get", ...args], { encoding: "utf8", stdio: "pipe", timeout: 10000 })
+		return execFileSync(manager, ["config", "get", ...args], {
+			encoding: "utf8",
+			stdio: "pipe",
+			timeout: builtInLimits.guestReadMs,
+		})
 	} catch (error) {
 		// older yarn releases reject settings they do not support
 		const output = String((error as { stdout?: unknown }).stdout ?? "")

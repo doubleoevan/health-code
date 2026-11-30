@@ -13,7 +13,10 @@ import type { PublishedReport } from "../report.ts"
  * Stores references to completed upgrades in immutable inspection reports.
  */
 export class UpgradeCache {
-	constructor(private readonly database: Database) {
+	constructor(
+		private readonly database: Database,
+		private readonly readMailbox: (digest: string) => string | null,
+	) {
 		database.exec(`CREATE TABLE IF NOT EXISTS cached_upgrades(
 			scope TEXT NOT NULL, target TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
 			PRIMARY KEY(scope,target))`)
@@ -110,6 +113,17 @@ export class UpgradeCache {
 				return undefined
 			}
 			const cached: UpgradeReportV2 = JSON.parse(row.payload)
+
+			// restore each mailbox kept as a file, and skip reuse when one is gone
+			for (const patch of cached.patches) {
+				const mailbox = patch.mailbox || this.readMailbox(patch.digest)
+				if (mailbox === null) {
+					return undefined
+				}
+				patch.mailbox = mailbox
+			}
+
+			// link the reused upgrade to the report that verified it
 			return { ...cached, reusedFromInspectionId: row.id }
 		}
 	}

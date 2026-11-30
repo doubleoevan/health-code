@@ -81,7 +81,7 @@ jobs:
 
 To answer Renovate and Dependabot pull requests on their own, add the [dependency pull request workflow](apps/cli/README.md#dependency-pull-requests). The health inspector then tries the upgrade behind each major, and behind any single upgrade whose CI goes red. Health Code runs it on its own Dependabot pull requests through [`.github/workflows/health-code.yml`](.github/workflows/health-code.yml).
 
-See the [CI guide](apps/cli/README.md) for dependency pull requests, the weekly schedule, the form, settings, the commit to use for each release and how to verify a download on other CI systems.
+See the [CI guide](apps/cli/README.md) for dependency pull requests, the weekly schedule, the form, settings, the commit to use for each release and how to verify a download on other CI systems. Version 1.0.0 raised the default time, spend and sandbox limits. [Upgrading to 1.0.0](apps/cli/README.md#upgrading-to-100) lists each old and new default.
 
 ## Packages
 

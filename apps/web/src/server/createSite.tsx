@@ -2,6 +2,8 @@ import { InspectionError, libraryVersion, toFeaturePage, toUpgradeMenu, type Upg
 import { type Context, Hono } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { HTTPException } from "hono/http-exception"
+import { routePath } from "hono/route"
+import { secureHeaders } from "hono/secure-headers"
 import type { PageProps } from "../client/Page.tsx"
 import { continuousIntegrationSetupUrl } from "../report.ts"
 import { adminPage } from "./adminPage.tsx"
@@ -9,6 +11,7 @@ import type { AdmissionRequest } from "./admitInspections.ts"
 import { buildReportInvestigationPrompt } from "./buildReportInvestigationPrompt.ts"
 import type { Inspections } from "./executeInspection.ts"
 import { SiteError } from "./inspectionSource.ts"
+import { logRequestError } from "./logInspection.ts"
 import { readSubmission, resolveChoice, type Submission } from "./readSubmission.ts"
 import { AdmissionError, toUtcDay, type Visitor } from "./recordAdmissions.ts"
 import { type Assets, renderPage } from "./renderPage.tsx"
@@ -105,6 +108,24 @@ async function startSubmission({
 		: { id: inspections.submit(submission.repositoryUrl, choice), reused: false }
 }
 
+// the hosted site's content security policy, a year of HSTS, no framing and the browser's default referrer policy
+const turnstile = "https://challenges.cloudflare.com"
+const hostedSecurityHeaders = {
+	contentSecurityPolicy: {
+		defaultSrc: ["'self'"],
+		scriptSrc: ["'self'", turnstile],
+		frameSrc: [turnstile],
+		connectSrc: ["'self'"],
+		imgSrc: ["'self'"],
+		fontSrc: ["'self'"],
+		styleSrc: ["'self'"],
+		frameAncestors: ["'none'"],
+	},
+	strictTransportSecurity: "max-age=31536000",
+	xFrameOptions: "DENY",
+	referrerPolicy: "strict-origin-when-cross-origin",
+}
+
 export function createSite(options: {
 	inspections: Inspections
 	origin: string
@@ -114,14 +135,22 @@ export function createSite(options: {
 	const { inspections, replay, assets } = options
 	const app = new Hono()
 
-	// Keep external response bodies and request headers out of error logs.
-	app.onError((error, context) =>
-		error instanceof HTTPException
-			? error.getResponse()
-			: context.json({ message: "The service could not complete this request." }, 500),
-	)
+	// log each unexpected error by its route and type, keeping request content and messages out of the line
+	app.onError((error, context) => {
+		if (error instanceof HTTPException) {
+			return error.getResponse()
+		}
+		const { method } = context.req
+		logRequestError({ method, route: routePath(context), error, requestId: context.req.header("x-request-id") })
+		return context.json({ message: "The health inspector could not complete this request." }, 500)
+	})
 	const launch = inspections.launch
 	const siteMode = replay ? "replay" : launch ? "hosted" : "local"
+
+	// allow only the site's own resources and Turnstile on the hosted site
+	if (siteMode === "hosted") {
+		app.use(secureHeaders(hostedSecurityHeaders))
+	}
 	const hostname = new URL(options.origin).hostname
 	function visitor(context: Context): Visitor {
 		if (!launch) {
@@ -346,11 +375,11 @@ export function createSite(options: {
 	// serve immutable patch downloads by verified digest
 	app.get("/patches/:file", (context) => {
 		const digest = /^([0-9a-f]{64})\.patch$/.exec(context.req.param("file"))?.[1]
-		const bytes = digest && inspections.store.patch(digest)
-		if (!bytes) {
+		const patch = digest && inspections.store.patches.read(digest)
+		if (!patch) {
 			return context.notFound()
 		}
-		return new Response(new Uint8Array(bytes), {
+		return new Response(patch, {
 			headers: {
 				"Content-Type": "application/octet-stream",
 				"Content-Disposition": `attachment; filename="${digest}.patch"`,

@@ -7,8 +7,10 @@ import type {
 	ModelRoute,
 	Pricing,
 } from "../agentContracts.ts"
-import { bounded, checkOperation, type InspectionContext } from "../collectEvents.ts"
+import { bounded, checkOperation } from "../boundOperation.ts"
+import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import type { Ledger } from "./modelBudget.ts"
 
 type CallerModelRole = "releaseSummary" | "featureMatch"
@@ -39,10 +41,6 @@ export interface ModelRequestSandbox {
 	close(name: string, operation: Operation & { creationPending?: boolean }): Promise<void>
 }
 
-// leave room for reasoning before the structured answer
-export const callerOutputTokens = 4096
-export const callerModelCallTimeoutMs = 120000
-
 /**
  * Names the model request sandbox sibling of a repository sandbox.
  */
@@ -68,7 +66,7 @@ export function snapshotSandboxModelRequest(request: SandboxModelRequest): Sandb
 		// Provider callers share the engine’s paid output ceiling.
 		!Number.isSafeInteger(request.output) ||
 		request.output < 1 ||
-		request.output > callerOutputTokens
+		request.output > builtInLimits.callerReplyTokens
 	) {
 		throw new InspectionError("invalid-sandbox-model-request", "Invalid sandbox model request")
 	}
@@ -142,7 +140,7 @@ export class ModelRequestSandboxAllocation {
 			const name = toModelRequestSandboxName(context.id)
 			this.name = name
 			allocated(name, reserve / 1e6)
-			const timeoutMs = Math.min(operation.timeoutMs, 60000)
+			const timeoutMs = Math.min(operation.timeoutMs, builtInLimits.sandboxOpenMs)
 
 			// Share a single cold start with concurrent first requests.
 			this.opening = bounded((signal) => this.provider.open(name, route, { timeoutMs, signal }), {

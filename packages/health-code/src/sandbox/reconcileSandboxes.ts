@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { InspectionError } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 
 const runtimePage = z.object({
 	data: z.array(
@@ -21,12 +22,18 @@ export function toSandboxPrefix(deployment: string): string {
 }
 
 /**
- * Reclaims abandoned deployment sandboxes at startup and during scheduled cleanup.
+ * Reclaims abandoned sandboxes at startup and during scheduled cleanup: a deployment's, or every runtime under a name
+ * prefix. A finished Inspection's runtimes go at any age, and other unleased runtimes once they pass `createdBefore`.
  */
 export async function reconcileSandboxes(options: {
-	deployment: string
+	// name exactly one scope: a deployment or a name prefix
+	deployment?: string
+	prefix?: string
 	token: string
+
+	// keep live runtimes, take finished ones at any age and others past the cutoff
 	liveInspectionIds: ReadonlySet<string>
+	finishedInspectionIds?: ReadonlySet<string>
 	createdBefore?: number
 	firstSeen?: Map<string, number>
 	fetch?: typeof globalThis.fetch
@@ -36,8 +43,8 @@ export async function reconcileSandboxes(options: {
 		throw new InspectionError("cleanup-inventory", "Scheduled cleanup requires a persistent firstSeen map")
 	}
 
-	// restrict runtime inventory to the selected deployment
-	const prefix = toSandboxPrefix(options.deployment)
+	// restrict runtime inventory to the selected deployment or name prefix
+	const prefix = toInventoryPrefix(options)
 	const origin = "https://api.runta.com/v2/runtimes"
 	const request = options.fetch ?? fetch
 	const headers = { Authorization: `Bearer ${options.token}` }
@@ -51,7 +58,11 @@ export async function reconcileSandboxes(options: {
 
 	// Finish inventory before deletions alter page boundaries.
 	while (true) {
-		const response = await request(url, { headers, redirect: "error", signal: AbortSignal.timeout(15000) })
+		const response = await request(url, {
+			headers,
+			redirect: "error",
+			signal: AbortSignal.timeout(builtInLimits.reconcileRequestMs),
+		})
 		if (!response.ok) {
 			await response.body?.cancel()
 			throw new InspectionError("cleanup-inventory", "Unable to list deployment sandboxes")
@@ -59,7 +70,7 @@ export async function reconcileSandboxes(options: {
 
 		// separate abandoned deployment runtimes from live inspections
 		const page = runtimePage.parse(await response.json())
-		for (const runtime of orphanedRuntimes(page.data, { prefix, observed, ...options })) {
+		for (const runtime of orphanedRuntimes(page.data, { ...options, prefix, observed })) {
 			revisionByOrphanRuntimeId.set(runtime.id, runtime.revision)
 		}
 		if (!page.pagination.has_more) {
@@ -82,6 +93,19 @@ export async function reconcileSandboxes(options: {
 	for (const id of revisionByOrphanRuntimeId.keys()) {
 		options.firstSeen?.delete(id)
 	}
+}
+
+// require exactly one of a deployment name or a lowercase name prefix ending in a hyphen
+function toInventoryPrefix({ deployment, prefix }: { deployment?: string; prefix?: string }): string {
+	if (prefix !== undefined && deployment === undefined && /^[a-z][a-z0-9-]{0,31}-$/.test(prefix)) {
+		return prefix
+	}
+
+	// reject a malformed prefix or one given with a deployment
+	if (prefix !== undefined) {
+		throw new InspectionError("invalid-deployment", "Expected a deployment name or a lowercase name prefix")
+	}
+	return toSandboxPrefix(deployment ?? "")
 }
 
 function updateObservedTimes(firstSeen: Map<string, number> | undefined, observed: ReadonlyMap<string, number>): void {
@@ -113,7 +137,7 @@ async function deleteOrphans({
 				method: "DELETE",
 				headers,
 				redirect: "error",
-				signal: AbortSignal.timeout(15000),
+				signal: AbortSignal.timeout(builtInLimits.reconcileRequestMs),
 			})
 			await response.body?.cancel()
 
@@ -137,6 +161,7 @@ function* orphanedRuntimes(
 	options: {
 		prefix: string
 		liveInspectionIds: ReadonlySet<string>
+		finishedInspectionIds?: ReadonlySet<string>
 		createdBefore?: number
 		firstSeen?: Map<string, number>
 		observed: Map<string, number>
@@ -159,8 +184,9 @@ function* orphanedRuntimes(
 		const observed = Number.isFinite(timestamp) ? timestamp : (options.firstSeen?.get(runtime.id) ?? Date.now())
 		options.observed.set(runtime.id, observed)
 
-		// Leave younger unleased runtimes visible to the next sweep.
-		if (options.createdBefore !== undefined && observed >= options.createdBefore) {
+		// Leave younger unleased runtimes visible to the next sweep, unless their Inspection has finished.
+		const isFinished = options.finishedInspectionIds?.has(suffix) ?? false
+		if (!isFinished && options.createdBefore !== undefined && observed >= options.createdBefore) {
 			continue
 		}
 		yield runtime

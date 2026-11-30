@@ -38,7 +38,9 @@ export async function startInspections(
 		const environment = await read(platform)
 
 		// Let the configured worker reclaim stale allocations before accepting paid work.
-		const source = replay ? (await import("./replayInspection.ts")).createReplaySource() : createLiveSource(environment)
+		const source = replay
+			? (await import("./replayInspection.ts")).createReplaySource()
+			: createLiveSource(environment, { githubReads: store.githubReads })
 		const inspections = new Inspections(store, source, undefined, new LaunchService(environment, replay))
 		return { inspections, port, replay, origin }
 	}

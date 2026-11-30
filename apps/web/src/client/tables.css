@@ -1,0 +1,23 @@
+/* the details tables */
+section > table {
+	width: 100%;
+	border-collapse: collapse;
+}
+th,
+td {
+	padding: 0.5rem 0.75rem;
+	border: 1px solid var(--rule);
+	text-align: start;
+	vertical-align: top;
+}
+th[scope="row"] {
+	width: 35%;
+	color: var(--muted);
+}
+th[scope="rowgroup"] {
+	background: var(--wash);
+}
+td ul {
+	margin: 0;
+	padding-inline-start: 1.25rem;
+}

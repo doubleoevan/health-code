@@ -11,7 +11,7 @@ import {
 import { fixtureCommit, fixtureUrl } from "./providerContract.ts"
 
 function offline(
-	output = "TOKEN=private-sample",
+	output = "TOKEN=private-sample-4f9c21",
 	commit = fixtureCommit,
 ): ReturnType<typeof createFakeSandboxProvider> {
 	return createFakeSandboxProvider({
@@ -260,7 +260,7 @@ test("a timed-out final check settles before its caller can publish", async () =
 	// attempt publication only after the bounded final check settles
 	await assert.rejects(
 		async () => {
-			await context.group("setup", "Final patch check", async () => {
+			const work = async (): Promise<void> => {
 				assert.ok(context.operation("tests").timeoutMs <= 20)
 				try {
 					await context.step(
@@ -272,7 +272,8 @@ test("a timed-out final check settles before its caller can publish", async () =
 				} finally {
 					settled = true
 				}
-			})
+			}
+			await context.group({ stage: "setup", label: "Final patch check", work })
 			published = true
 		},
 		{ code: "deadline" },

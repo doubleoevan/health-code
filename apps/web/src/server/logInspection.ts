@@ -1,4 +1,27 @@
-import type { InspectionError } from "health-code"
+import { type InspectionError, toUsageCosts } from "health-code"
+
+// the grammar a logged name, code or request identifier must match. anything else is left out
+const loggedTextGrammar = /^[\w.:-]{1,128}$/
+
+/**
+ * Logs one unexpected request error as a JSON line: the method, the route pattern, the error's name and typed code,
+ * and the request's own identifier. It never logs the message, the body, the query or any other header.
+ */
+export function logRequestError(input: { method: string; route: string; error: unknown; requestId?: string }): void {
+	const { error } = input
+	const name = error instanceof Error ? error.name : typeof error
+	const code = (error as { code?: unknown } | null)?.code
+	console.error(
+		JSON.stringify({
+			event: "request-error",
+			method: input.method,
+			route: input.route,
+			error: loggedTextGrammar.test(name) ? name : "Error",
+			code: typeof code === "string" && loggedTextGrammar.test(code) ? code : null,
+			requestId: input.requestId && loggedTextGrammar.test(input.requestId) ? input.requestId : null,
+		}),
+	)
+}
 
 export function logInspection(input: {
 	row: { id: string; repositoryUrl: string }
@@ -25,7 +48,7 @@ export function logInspection(input: {
 			verdicts: counts,
 			modelCostUsd: usage?.modelCostUsd ?? null,
 			modelReservedUsd: usage?.modelReservedUsd ?? null,
-			sandboxUpperBoundUsd: usage?.runtimes.reduce((sum, item) => sum + item.upperBoundUsd, 0) ?? null,
+			sandboxUpperBoundUsd: usage ? toUsageCosts(usage).sandboxUsd : null,
 			totalUpperBoundUsd: usage?.totalUpperBoundUsd ?? null,
 		}),
 	)

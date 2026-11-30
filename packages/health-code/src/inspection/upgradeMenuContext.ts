@@ -1,12 +1,5 @@
 import { randomUUID } from "node:crypto"
 import {
-	defaultStageTimeouts,
-	type StepStatus,
-	toEventDeliveryError,
-	toInspectionEvent,
-	trackStep,
-} from "../collectEvents.ts"
-import {
 	type EventPayload,
 	InspectionError,
 	type InspectionEvent,
@@ -14,8 +7,11 @@ import {
 	type InspectionReport,
 	type PackageManager,
 } from "../contracts.ts"
+import { toLimitReached, toLimitReachedText } from "../limitReached.ts"
+import { toLimit } from "../readLimitSettings.ts"
 import { toSandboxPackageManagerVersion } from "../sandbox/packageManagerVersions.ts"
 import { toRepositoryUrl } from "../toRepositoryUrl.ts"
+import { type StepStatus, toEventDeliveryError, toInspectionEvent, trackStep } from "../trackStep.ts"
 import { checkRegistryTarget, type TargetCheck } from "../upgrades/checkUpgradeTarget.ts"
 import { fetchRegistryVersions, type RegistryOptions } from "../upgrades/fetchRegistryVersions.ts"
 import { parseRegistryVersions, toPartialLookupIssue } from "../upgrades/parseRegistryVersions.ts"
@@ -30,7 +26,6 @@ import {
 	readLockedDependencies,
 } from "../upgrades/readLockedDependencies.ts"
 import {
-	defaultRepositoryFileLimits,
 	isGitObjectId,
 	type RepositoryFileLimits,
 	readRepositoryFiles,
@@ -72,7 +67,7 @@ type DeprecatedStageTimeouts = {
 export type UpgradeMenuLimits = Pick<InspectionLimits, "maxDurationMs"> &
 	Partial<RepositoryFileLimits> &
 	Pick<RegistryOptions, "registryConcurrency" | "maxRegistryResponseBytes"> & {
-		timeouts?: { registry?: number } & DeprecatedStageTimeouts
+		timeouts?: { registry?: number; github?: number } & DeprecatedStageTimeouts
 	}
 
 export type UpgradeMenuOptions = {
@@ -106,10 +101,6 @@ type UpgradeMenuTargetLookup = { dependency: string; to: string; lockedVersions:
 // the registry versions an upgrade menu found, the packages over the size limit and what is missing
 type UpgradeMenuVersions = { versions: Record<string, string[]>; oversizedPackageNames: string[]; issue?: string }
 
-// the default bounds on the whole call and on its github reads
-const defaultUpgradeMenuDurationMs = 120000
-const githubTimeoutMs = 30000
-
 /**
  * Holds one upgrade menu call's deadline and delivers its Inspection Events.
  */
@@ -128,7 +119,7 @@ export class UpgradeMenuContext {
 		}
 
 		// bound the whole call and keep the caller's cancellation
-		const durationMs = options.limits?.maxDurationMs ?? defaultUpgradeMenuDurationMs
+		const durationMs = toLimit("upgradeMenuTime", options.limits?.maxDurationMs)
 		this.deadline = this.started + durationMs
 		const timeout = AbortSignal.timeout(Math.max(0, durationMs))
 		this.signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
@@ -179,11 +170,13 @@ export async function withUpgradeMenuContext<T>(
 export async function readUpgradeMenuProject(context: UpgradeMenuContext): Promise<UpgradeMenuProject> {
 	// give the github reads a share of the deadline
 	const { options } = context
+	const githubTimeoutSignal = AbortSignal.timeout(toLimit("github", options.limits?.timeouts?.github))
 	const session: GithubSession = {
 		repository: context.repositoryUrl.slice("https://github.com/".length),
 		githubToken: options.githubToken,
 		request: options.request ?? fetch,
-		signal: AbortSignal.any([context.signal, AbortSignal.timeout(githubTimeoutMs)]),
+		signal: AbortSignal.any([context.signal, githubTimeoutSignal]),
+		githubTimeoutSignal,
 		requestCount: 0,
 	}
 
@@ -210,7 +203,7 @@ export async function lookUpUpgradeMenuVersions(
 	// bound the lookup by its timeout and the whole call
 	const { limits, request, signal: callerSignal } = context.options
 	const names = Object.keys(project.lockedDependencies.sources)
-	const registryTimeoutMs = limits?.timeouts?.registry ?? defaultStageTimeouts.registry
+	const registryTimeoutMs = toLimit("registry", limits?.timeouts?.registry)
 	const timeoutMs = Math.max(0, Math.min(registryTimeoutMs, context.deadline - Date.now()))
 	const timeout = AbortSignal.timeout(timeoutMs)
 	const registryResults = await context.step(
@@ -297,9 +290,10 @@ async function detectUpgradeMenuProject({
 			commit: repository.commit,
 			isRevisionSupplied,
 			limits: {
-				maxWorkspaces: limits?.maxWorkspaces ?? defaultRepositoryFileLimits.maxWorkspaces,
-				maxLockfileBytes: limits?.maxLockfileBytes ?? defaultRepositoryFileLimits.maxLockfileBytes,
-				maxTotalBytes: limits?.maxTotalBytes ?? defaultRepositoryFileLimits.maxTotalBytes,
+				maxWorkspaces: toLimit("workspaces", limits?.maxWorkspaces),
+				maxManifestBytes: toLimit("manifestSize", limits?.maxManifestBytes),
+				maxLockfileBytes: toLimit("lockfileSize", limits?.maxLockfileBytes),
+				maxTotalBytes: toLimit("totalSize", limits?.maxTotalBytes),
 			},
 		})
 		const lockedDependencies = readLockedDependencies(repositoryFiles)
@@ -336,15 +330,30 @@ function toUndetectedProject(repository: InspectionReport["repository"], error: 
 	return { repository, packageManager: { reason } }
 }
 
-// name a passed deadline or a cancellation before falling back to a generic failure
+// name the upgrade menu's own limit once its window is spent, and any other failure as it came
 function toUpgradeMenuFailure(error: unknown, context: UpgradeMenuContext): InspectionError {
+	const failure = toTypedFailure(error, context)
+	const now = Date.now()
+	if (failure.code !== "deadline" || now < context.deadline) {
+		return failure
+	}
+
+	// record the limit, its value and how long the call ran, after what a slow GitHub read received
+	const limitMs = context.deadline - context.started
+	const limitReached = toLimitReached({ limit: "upgradeMenuTime", value: limitMs, ranMs: now - context.started })
+	const slowRead = failure.message.startsWith("Reading the repository from GitHub") ? `${failure.message} ` : ""
+	return new InspectionError("deadline", `${slowRead}${toLimitReachedText(limitReached)}`)
+}
+
+// name a passed deadline or a cancellation before falling back to a generic failure
+function toTypedFailure(error: unknown, context: UpgradeMenuContext): InspectionError {
 	if (error instanceof InspectionError) {
 		return error
 	}
 
 	// name the deadline or the cancellation that ended the call
 	if (context.signal.aborted) {
-		return toAbortError(context.signal)
+		return toAbortError({ signal: context.signal })
 	}
 	return new InspectionError("menu-failed", "The upgrade menu could not be built. Try again.")
 }

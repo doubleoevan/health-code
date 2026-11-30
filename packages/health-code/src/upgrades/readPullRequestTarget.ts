@@ -1,9 +1,10 @@
 import { gt, major, minor, valid } from "semver"
 import { InspectionError } from "../contracts.ts"
+import { limitSettings, mebibyte } from "../limitSettings.ts"
 import { toRepositoryUrl } from "../toRepositoryUrl.ts"
 import { toHighestVersion, toUpgradeKind } from "./checkUpgradeTarget.ts"
 import { isPackageName } from "./fetchRegistryVersions.ts"
-import { mebibyte, ResponseTooLargeError, readBoundedJson } from "./readBoundedJson.ts"
+import { ResponseTooLargeError, readBoundedJson } from "./readBoundedJson.ts"
 import { type LockedDependencies, lockfiles, readLockedDependencies } from "./readLockedDependencies.ts"
 import {
 	defaultRepositoryFileLimits,
@@ -78,7 +79,6 @@ type Comparison = { baseCommit: string; changes: "none" | "package-files" | "oth
 type DependencyMove = MovedDependency & { problem?: "mixed-versions" | "not-an-upgrade" }
 
 const jsonAccept = "application/vnd.github+json"
-const githubTimeoutMs = 30000
 const maxComparedFiles = 300
 const maxComparisonBytes = 16 * mebibyte
 const tooLarge = Symbol("too large")
@@ -110,12 +110,13 @@ export async function readPullRequestTarget(options: PullRequestTargetOptions): 
 	}
 
 	// bound the reads and keep the caller's cancellation
-	const timeout = AbortSignal.timeout(githubTimeoutMs)
+	const timeout = AbortSignal.timeout(limitSettings.github.defaultValue)
 	const session: GithubSession = {
 		repository,
 		githubToken: options.githubToken,
 		request: options.request ?? fetch,
 		signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+		githubTimeoutSignal: timeout,
 		requestCount: 0,
 	}
 
@@ -141,6 +142,12 @@ export async function readPullRequestTarget(options: PullRequestTargetOptions): 
 	const lockedPair = await readLockedPair({ session, ...commits, limits: options.limits })
 	if ("reason" in lockedPair) {
 		return { ...identity, ...toReason(lockedPair.reason) }
+	}
+
+	// a skipped dependency that changes its address or lockfile entry is a second change
+	const { base, head } = lockedPair
+	if (!isSameRecord(base.skippedEntries, head.skippedEntries)) {
+		return { ...identity, ...toReason("not-an-upgrade") }
 	}
 	return { ...identity, ...selectTarget(listMoves(lockedPair), commits) }
 }
@@ -312,7 +319,7 @@ function listMoves({ base, head }: { base: LockedDependencies; head: LockedDepen
 	return moves
 }
 
-function isSameRecord(first: Record<string, string>, second: Record<string, string>): boolean {
+function isSameRecord(first: Record<string, unknown>, second: Record<string, unknown>): boolean {
 	const keys = new Set([...Object.keys(first), ...Object.keys(second)])
 	return [...keys].every((key) => first[key] === second[key])
 }
@@ -378,11 +385,11 @@ function toPrintableLogin(login: string): string {
 // read a bounded answer and name what ended the read. an answer past its bound is returned as too large
 async function readJson(session: GithubSession, response: Response, maxBytes = mebibyte): Promise<unknown> {
 	try {
-		return await readBoundedJson(response, maxBytes)
+		return await readBoundedJson(response, { maxBytes, progress: session })
 	} catch (error) {
 		// name the deadline or the cancellation that ended the read
 		if (session.signal.aborted) {
-			throw toAbortError(session.signal)
+			throw toAbortError(session)
 		}
 
 		// tell an answer past its bound from one that could not be read

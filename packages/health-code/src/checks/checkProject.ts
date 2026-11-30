@@ -1,5 +1,6 @@
 import { z } from "zod"
-import { type CheckTimeoutError, checkOperation, type InspectionContext } from "../collectEvents.ts"
+import { checkOperation } from "../boundOperation.ts"
+import type { CheckTimeoutError, InspectionContext } from "../collectEvents.ts"
 import type {
 	Baseline,
 	CheckResult,
@@ -17,7 +18,10 @@ import type {
 	UpgradeReport,
 } from "../contracts.ts"
 import { InspectionError, SandboxUnavailableError } from "../contracts.ts"
+import { toLimitReached, toLimitReachedText } from "../limitReached.ts"
+import { limitSettings } from "../limitSettings.ts"
 import { redactSecrets } from "../redactSecrets.ts"
+import type { CheckStage } from "../sizeFromBaseline.ts"
 import {
 	ProjectEvidenceError,
 	parseRegistryVersions,
@@ -29,8 +33,11 @@ import { selectUpgrades } from "../upgrades/selectUpgrades.ts"
 import { toUpgradeInstallTimeout, untested } from "./confirmCheck.ts"
 import { installDeclaredPackageManager, type PackageManagerSource } from "./installDeclaredPackageManager.ts"
 import { mergeTestInventory } from "./mergeTestInventory.ts"
+import { readObservation, unobserved } from "./readObservation.ts"
 import { readCheckErrors } from "./readTypeErrors.ts"
 import { selectUpgradeTarget } from "./selectUpgradeTarget.ts"
+import { toGuestFailureReason } from "./toGuestFailureReason.ts"
+import { toTestCheck } from "./toTestCheck.ts"
 
 const projectSchema = z.object({
 	manager: z.enum(["npm", "bun", "pnpm", "yarn"]),
@@ -41,28 +48,15 @@ const projectSchema = z.object({
 	testScript: z.string().optional(),
 	environment: z.array(z.string()),
 })
-const testReport = z.object({
-	complete: z.boolean(),
-	granularity: z.enum(["case", "exit"]),
-	failures: z.array(z.object({ file: z.string(), workspace: z.string(), name: z.string().optional() })),
-})
 const guest = ["node", "/opt/health-code/project.mjs"]
 export function pending(reason: string): Baseline {
 	const result = untested(reason)
 	return { install: result, typecheck: result, tests: result }
 }
 
-// supply incomplete evidence for upgrades skipped before installation
-const unobserved: Observation = { complete: false, findings: [], reason: "Installation has not been observed" }
 export function skippedUpgrade(upgrade: Upgrade, reason: string, detail?: string): UpgradeReport {
 	const result = untested(reason)
 	return { ...upgrade, ...pending(reason), result: detail ? { ...result, detail } : result, observation: unobserved }
-}
-
-function toMissingActivity(activity: string, observation: Observation): string | undefined {
-	if (!observation.complete) {
-		return [`Could not verify all ${activity}.`, observation.reason].filter(Boolean).join(" ")
-	}
 }
 
 export class NodeAdapter implements EcosystemAdapter {
@@ -86,17 +80,24 @@ export class NodeAdapter implements EcosystemAdapter {
 
 	// collect guest metadata within its stage timeout
 	async data(args: string[], stage: "setup" | "detect" | "registry" = "setup"): Promise<unknown> {
-		return this.context.step(stage, args[0] ?? "Read project", (options) => this.readMetadata(args, options))
+		return this.context.step(stage, args[0] ?? "Read project", (options, stepId) =>
+			this.readMetadata(args, options, stepId),
+		)
 	}
 
-	private async readMetadata(args: string[], options: Operation): Promise<unknown> {
+	private async readMetadata(args: string[], options: Operation, stepId?: string): Promise<unknown> {
 		const result = await this.call(args, options)
 		if (args[0] === "registry" && result.timedOut) {
 			throw new InspectionError("registry-command-timeout", "Registry command timed out")
 		}
 
+		// keep the Guest's output in the log and name only a fixed reason. the output can quote repository files
 		if (result.exitCode || result.stdoutTruncated) {
-			throw new ProjectEvidenceError(redactSecrets(result.stderr).slice(-512) || "Incomplete project metadata")
+			const stderr = redactSecrets(result.stderr).slice(-512)
+			if (stepId && stderr) {
+				await this.context.emit({ type: "detail", stepId, stream: "stderr", text: stderr, truncated: false })
+			}
+			throw new ProjectEvidenceError(stderr ? toGuestFailureReason(stderr) : "Incomplete project metadata")
 		}
 
 		// Reject malformed metadata before using it as project evidence.
@@ -186,7 +187,8 @@ export class NodeAdapter implements EcosystemAdapter {
 		return this.context.step(
 			action === "registry" ? "registry" : "setup",
 			action,
-			async (options) => parseRegistryVersions(await this.readMetadata([action, ...names], options), names),
+			async (options, stepId) =>
+				parseRegistryVersions(await this.readMetadata([action, ...names], options, stepId), names),
 			(result) => {
 				const availablePackageCount = Object.keys(result.versions).length
 				return availablePackageCount === names.length ? "passed" : availablePackageCount ? "untested" : "failed"
@@ -253,8 +255,11 @@ export class NodeAdapter implements EcosystemAdapter {
 	// observe installation of the requested upgrade
 	async bumpDependency(upgrade: Upgrade): Promise<{ check: CheckResult; observation: Observation }> {
 		const install = await this.check(["install", upgrade.dependency, upgrade.to], true)
-		if (install.check.status === "untested" && install.check.reason === "command-timeout") {
-			install.check.detail = toUpgradeInstallTimeout(install.check.evidence.at(-1)?.durationMs)
+		const { check } = install
+
+		// name the upgrade's install time when no limit of its own was reached
+		if (check.status === "untested" && check.reason === "command-timeout" && !check.limitReached) {
+			check.detail = toUpgradeInstallTimeout(check.evidence.at(-1)?.durationMs)
 		}
 		return install
 	}
@@ -283,7 +288,7 @@ export class NodeAdapter implements EcosystemAdapter {
 						? { status: "passed", evidence: [evidence] }
 						: { status: "failed", evidence: [evidence], failingTests: readCheckErrors(args, raw) }
 				if (raw.timedOut) {
-					check = untested("command-timeout", [evidence])
+					check = this.toCommandTimeout(stage, options.timeoutMs, evidence)
 				} else if (stage === "tests") {
 					// reconcile test failures with the runner's structured report
 					check = await this.testResult(check, options)
@@ -309,7 +314,18 @@ export class NodeAdapter implements EcosystemAdapter {
 			stdoutTruncated: false,
 			stderrTruncated: false,
 		}
-		return { ...untested("command-timeout", [evidence]), detail: error.message }
+		return { ...untested("command-timeout", [evidence]), detail: error.message, limitReached: error.limitReached }
+	}
+
+	// name the check's own limit when its command used all of it. a shorter window or an early stop names nothing here
+	// count a run within 10% of the limit as reaching it, to allow for the Guest's own start and exit
+	private toCommandTimeout(stage: CheckStage, timeoutMs: number, evidence: Evidence): CheckResult {
+		const limitMs = this.context.stageLimitMs(stage)
+		if (timeoutMs < limitMs || evidence.durationMs < limitMs * 0.9) {
+			return untested("command-timeout", [evidence])
+		}
+		const limitReached = toLimitReached({ limit: stage, value: limitMs, ranMs: evidence.durationMs })
+		return { ...untested("command-timeout", [evidence]), detail: toLimitReachedText(limitReached), limitReached }
 	}
 
 	// apply and disclose the install policy chosen for the baseline
@@ -347,70 +363,11 @@ export class NodeAdapter implements EcosystemAdapter {
 
 	// retain incomplete test evidence when the reporter failed
 	private async testResult(result: CheckResult, options: Operation): Promise<CheckResult> {
-		const raw = await this.call(["report"], options)
-		if (raw.exitCode || raw.stdoutTruncated) {
-			return untested("incomplete-test-report", result.evidence)
-		}
-		try {
-			// validate the runner's reported coverage
-			const report = testReport.parse(JSON.parse(raw.stdout))
-			if (!report.complete) {
-				return untested("incomplete-test-report", result.evidence)
-			}
-			if (this.context.options.includeTestInventory && report.granularity === "exit") {
-				result.inventoryUnavailable = "Test command reports only an exit status"
-			}
-
-			// retain named failures and flag unexplained failing exits
-			if (report.failures.length) {
-				return { status: "failed", evidence: result.evidence, failingTests: report.failures }
-			}
-			if (result.status === "failed" && report.granularity === "case") {
-				return untested("unidentified-test-failure", result.evidence)
-			}
-			return result
-		} catch {
-			// classify malformed reports as untested
-			return untested("invalid-test-report", result.evidence)
-		}
+		const reportResult = await this.call(["report"], options)
+		return toTestCheck({ result, reportResult, includeTestInventory: this.context.options.includeTestInventory })
 	}
-	private async observe(id?: string, signal?: AbortSignal, networkOnly = false): Promise<Observation> {
-		if (!id) {
-			return unobserved
-		}
-
-		// combine network and filesystem observations
-		const provider = this.context.options.sandboxProvider
-		const [network, files] = await Promise.all([
-			provider.readAttemptedConnections(this.sandbox, id),
-			networkOnly ? { complete: true, findings: [], reason: undefined } : provider.readFileChanges(this.sandbox, id),
-		])
-		checkOperation(signal)
-
-		// emit a sandbox event for each blocked connection
-		const findings = [...network.findings, ...files.findings]
-		for (const finding of findings) {
-			checkOperation(signal)
-			if (finding.kind === "connection" && finding.outcome === "blocked") {
-				await this.context.emit({
-					type: "sandbox.event",
-					action: "connection-blocked",
-					sandboxId: this.sandbox.id,
-					detail: finding.destination,
-				})
-			}
-		}
-
-		// report coverage across the requested observation channels
-		return {
-			complete: network.complete && files.complete,
-			findings,
-			reason:
-				[toMissingActivity("network connections", network), toMissingActivity("filesystem changes", files)]
-					.filter(Boolean)
-					.join(" ") || undefined,
-			...(network.destinations ? { destinations: network.destinations } : {}),
-		}
+	private async observe(id?: string, signal?: AbortSignal, isNetworkOnly = false): Promise<Observation> {
+		return readObservation({ context: this.context, sandbox: this.sandbox, id, signal, isNetworkOnly })
 	}
 
 	// select the typecheck mode detected in the project
@@ -420,18 +377,25 @@ export class NodeAdapter implements EcosystemAdapter {
 			: (await this.check(["typecheck", this.project?.typecheck ?? "check"])).check
 	}
 
-	// run the declared test script with the selected inventory policy
+	// run the declared test script with the selected inventory policy and the workspace report limit
 	async test(): Promise<CheckResult> {
-		return this.project?.testScript
-			? (
-					await this.check(
-						this.context.options.includeTestInventory ? ["tests", "--inventory"] : ["tests"],
-						this.watchChecks && "network",
-					)
-				).check
-			: untested("missing-test-script")
+		if (!this.project?.testScript) {
+			return untested("missing-test-script")
+		}
+
+		// add the inventory flag and any workspace report limit other than the default
+		const inventory = this.context.options.includeTestInventory ? ["--inventory"] : []
+		const args = ["tests", ...inventory, ...toWorkspaceReportArguments(this.context.maxWorkspaceReportBytes)]
+		return (await this.check(args, this.watchChecks && "network")).check
 	}
 }
+
+// pass the Guest a workspace report limit other than its default
+function toWorkspaceReportArguments(maxWorkspaceReportBytes: number): string[] {
+	const isDefault = maxWorkspaceReportBytes === limitSettings.workspaceReportSize.defaultValue
+	return isDefault ? [] : [`--workspace-report-bytes=${maxWorkspaceReportBytes}`]
+}
+
 // replace placeholders with the caller's safe test values
 function toCommandEnvironment(
 	setting: InspectionOptions["applicationEnvironment"],

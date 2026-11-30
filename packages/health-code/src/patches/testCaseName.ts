@@ -1,3 +1,5 @@
+import { guestFailureReasons } from "../guestFailureReasons.ts"
+
 type Assertion = { fullName?: string; title?: string; ancestorTitles?: string[] }
 
 /**
@@ -20,7 +22,7 @@ export function jsonCaseName(assertion: Assertion): string {
 
 	// fall back to the runner's full name when no title parts are available
 	if (typeof assertion.fullName !== "string") {
-		throw new Error("Missing test identity")
+		throw new Error(guestFailureReasons.missingTestIdentity)
 	}
 	return assertion.fullName.startsWith("[") ? JSON.stringify([assertion.fullName]) : assertion.fullName
 }

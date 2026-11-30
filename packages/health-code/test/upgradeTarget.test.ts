@@ -208,7 +208,7 @@ function inspectTarget({
 	targetAnswer?: object
 	from?: string | Record<string, string>
 }): ReturnType<typeof inspectRepository> {
-	const [detect, , ...checks] = scripts([], [], [])
+	const [detect, , ...checks] = scripts()
 	const lockedVersions = ["1.2.0", "1.1.0"]
 	const commands = [
 		...(detect ? [detect] : []),
@@ -287,7 +287,7 @@ test("the sandbox rejects a version the registry does not accept before the base
 })
 
 test("a target check the sandbox cannot answer leaves the decision to the install", async () => {
-	const [detect, , ...checks] = scripts([], [], [])
+	const [detect, , ...checks] = scripts()
 	const target = ["target", "widget", "1.3.0", "1.2.0", "1.1.0"]
 
 	// fail the guest command, then answer with text and with a status the rule does not know

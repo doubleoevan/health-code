@@ -1,9 +1,10 @@
 import { generateText } from "ai"
 import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { buildPrompt, maxEvidenceBytes, parseAnswer } from "../models/buildPrompt.ts"
 import { paidRequest, requestOverheadBytes, reserveCost } from "../models/modelBudget.ts"
-import { callerOutputTokens, type ModelRequestSandboxEvent } from "../models/modelRequestSandbox.ts"
+import type { ModelRequestSandboxEvent } from "../models/modelRequestSandbox.ts"
 import type { ModelInspection } from "./inspectModels.ts"
 
 export async function requestHostModel({
@@ -27,7 +28,7 @@ export async function requestHostModel({
 		evidence,
 		maxBytes,
 	})
-	const output = callerOutputTokens
+	const output = builtInLimits.callerReplyTokens
 	const reserve = reserveCost({ pricing, prompt, output })
 	if (engine.modelRequestSandbox && "credential" in configured) {
 		const modelRequestSandbox = engine.modelRequestSandbox

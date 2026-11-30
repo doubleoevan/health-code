@@ -2,10 +2,10 @@ import { setTimeout as delay } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import { ApiError, type Runta } from "@runta/runta-sdk"
 import type { ModelReply, ModelRoute } from "../agentContracts.ts"
-import { bounded, checkOperation } from "../collectEvents.ts"
+import { bounded, checkOperation } from "../boundOperation.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import {
-	callerModelCallTimeoutMs,
 	isModelRequestSandboxName,
 	type ModelRequestSandbox,
 	snapshotSandboxModelRequest,
@@ -78,7 +78,7 @@ export function createModelRequestSandbox({
 		// Replace the entire network policy before introducing any credential.
 		checkOperation(operation.signal)
 		await runtime.egress.setPolicy({ mode: "allowlist", allowedHosts: [target.hostname], deniedHosts: [] })
-		confirmNetworkPolicy([target.hostname], await runtime.egress.get())
+		confirmNetworkPolicy([target.hostname], await runtime.refreshInfo().then((info) => info.egressPolicy))
 		await confirmGateway({ runtime, route, isCredentialAttached: false, operation: remaining() })
 		const binding = await setCredentialBinding({ ...bindingOptions, route })
 
@@ -139,14 +139,14 @@ export function createModelRequestSandbox({
 				ingressSpecs: [],
 				egressPolicy: { mode: "allowlist", allowedHosts: [], deniedHosts: [] },
 				wait: false,
-				timeoutMs: Math.min(60000, operation.timeoutMs),
+				timeoutMs: Math.min(builtInLimits.sandboxOpenMs, operation.timeoutMs),
 			})
 
 			// Track partial creation before awaiting the provider reply.
 			const state: Allocation = { opening, stop: new AbortController() }
 			allocations.set(name, state)
 			const signal = operation.signal ? AbortSignal.any([operation.signal, state.stop.signal]) : state.stop.signal
-			const timeoutMs = Math.min(60000, operation.timeoutMs)
+			const timeoutMs = Math.min(builtInLimits.sandboxOpenMs, operation.timeoutMs)
 			state.busy = bounded(
 				async (signal) => {
 					const remaining = remainingOperation({ timeoutMs, signal })
@@ -160,7 +160,7 @@ export function createModelRequestSandbox({
 					// Verify the inherited policy before enabling the first model destination.
 					await runtime.waitUntilReady({ timeoutMs: remaining().timeoutMs })
 					checkOperation(signal)
-					confirmNetworkPolicy([], await runtime.egress.get())
+					confirmNetworkPolicy([], await runtime.refreshInfo().then((info) => info.egressPolicy))
 					await selectRoute({ state, runtime, route: selected, operation: remaining() })
 				},
 				{ timeoutMs, signal },
@@ -177,7 +177,7 @@ export function createModelRequestSandbox({
 			const modelRequest = snapshotSandboxModelRequest(input)
 			credentialTarget(modelRequest.route)
 			const signal = operation.signal ? AbortSignal.any([operation.signal, state.stop.signal]) : state.stop.signal
-			const timeoutMs = Math.min(callerModelCallTimeoutMs, operation.timeoutMs)
+			const timeoutMs = Math.min(builtInLimits.hostModelCallMs, operation.timeoutMs)
 			const previous = state.busy
 
 			// Queue the actual dispatch so an expired caller cannot send a late request.

@@ -24,7 +24,7 @@ async function inspectDeclared({
 }> {
 	const provider = createFakeSandboxProvider({
 		commit: fixtureCommit,
-		commands: [command(["declared-package-manager"], JSON.stringify(checkoutAnswer)), ...scripts([], [], [])],
+		commands: [command(["declared-package-manager"], JSON.stringify(checkoutAnswer)), ...scripts()],
 		...fixture,
 	})
 	if (!hasInstallOperation) {
@@ -136,7 +136,7 @@ test("a value that is more than a version number declares no version", async () 
 })
 
 test("a repository that declares no version runs the bundled version", async () => {
-	const provider = createFakeSandboxProvider({ commit: fixtureCommit, commands: scripts([], [], []) })
+	const provider = createFakeSandboxProvider({ commit: fixtureCommit, commands: scripts() })
 	const report = await inspectRepository({ repositoryUrl: fixtureUrl, sandboxProvider: provider, limits })
 	assert.deepEqual("name" in report.packageManager && report.packageManager.source, "bundled")
 	assert.deepEqual(provider.packageManagerInstalls, [])

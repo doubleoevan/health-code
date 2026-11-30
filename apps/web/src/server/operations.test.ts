@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { test } from "node:test"
+import { isDeepStrictEqual } from "node:util"
+import { type LimitSetting, limitSettings } from "health-code"
 import { replayRepositoryUrl } from "../report.ts"
 import { adminPage } from "./adminPage.tsx"
 import { LaunchService } from "./admitInspections.ts"
 import { createSite } from "./createSite.tsx"
 import { Inspections } from "./executeInspection.ts"
-import { toLaunchLimits } from "./launchLimits.ts"
+import { LaunchSettings, requiredLimitSettings, toLaunchLimits } from "./launchLimits.ts"
 import { publishReport } from "./publishReport.ts"
 import { readSiteEnvironment } from "./readConfiguration.ts"
 import { createReplaySource } from "./replayInspection.ts"
@@ -15,7 +18,11 @@ test("first-party cohorts exclude repeat and self views, count timely starts onc
 	const store = new InspectionStore(":memory:")
 	const now = Date.now(),
 		day = new Date(now).toISOString().slice(0, 10)
-	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100", HEALTH_CODE_DAILY_DEMO_LIMIT: "10" })
+	const limits = toLaunchLimits({
+		HEALTH_CODE_DAILY_COST_USD: "100",
+		HEALTH_CODE_DAILY_DEMO_LIMIT: "10",
+		HEALTH_CODE_MAX_COST_USD: "5",
+	})
 
 	// Link the report owner and each newly accepted inspection to a separate public queue row.
 	function start(key: string, visitor: string, time = now): string {
@@ -99,7 +106,11 @@ test("the admin row shows a day's fresh and reused upgrade menus beside its upgr
 	const store = new InspectionStore(":memory:")
 	const now = Date.now()
 	const day = new Date(now).toISOString().slice(0, 10)
-	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100", HEALTH_CODE_DAILY_DEMO_LIMIT: "10" })
+	const limits = toLaunchLimits({
+		HEALTH_CODE_DAILY_COST_USD: "100",
+		HEALTH_CODE_DAILY_DEMO_LIMIT: "10",
+		HEALTH_CODE_MAX_COST_USD: "5",
+	})
 
 	// count ten fresh menus and five reused ones
 	for (let index = 0; index < 15; index++) {
@@ -282,4 +293,60 @@ test("saved reports remain readable while boot configuration retries", async () 
 	await Bun.sleep(10)
 	configured.inspections.stop()
 	runtime.inspections.store.database.close()
+})
+
+test("every setting the hosting guide names is read, and its limits table matches the reader", () => {
+	const guide = readFileSync(new URL("../../HOSTING.md", import.meta.url), "utf8")
+	const sources = [...new Bun.Glob("*.{ts,tsx}").scanSync(import.meta.dir)]
+		.filter((file) => !file.includes(".test."))
+		.map((file) => readFileSync(`${import.meta.dir}/${file}`, "utf8"))
+		.join("\n")
+
+	// count a setting as read when the shared limit table names it, the launch limits respond to it or the site's code reads it
+	const defaults = toLaunchLimits({})
+	const changesLaunchLimits = (name: string, value: string): boolean => {
+		try {
+			return !isDeepStrictEqual(toLaunchLimits({ [name]: value }), defaults)
+		} catch {
+			return true
+		}
+	}
+
+	// check each name the guide mentions
+	const limitTableNames = new Set(Object.values<LimitSetting>(limitSettings).map((limit) => limit.setting))
+	for (const name of new Set(guide.match(/HEALTH_CODE_[A-Z_]+/g))) {
+		const isRead = limitTableNames.has(name) || changesLaunchLimits(name, "3") || sources.includes(name)
+		assert.ok(isRead, `${name} is named in HOSTING.md but nothing reads it`)
+	}
+
+	// check that each row's default leaves the limits unchanged and its limit ceiling is the largest value accepted
+	const rows = [...guide.matchAll(/^\| `(HEALTH_CODE_\w+)`[^|]*\| ([\d,]+) \| ([\d,]+|–) \|$/gm)]
+	assert.deepEqual(rows.map(([, name]) => name).sort(), requiredLimitSettings.toSorted())
+	for (const [, name, defaultText, ceilingText] of rows) {
+		const toNumber = (text: string): number => Number(text.replaceAll(",", ""))
+		assert.ok(name && defaultText && ceilingText)
+		assert.equal(changesLaunchLimits(name, String(toNumber(defaultText))), false, name)
+
+		// accept the limit ceiling and reject one past it
+		if (ceilingText !== "–") {
+			assert.doesNotThrow(() => toLaunchLimits({ [name]: String(toNumber(ceilingText)) }), name)
+			assert.throws(() => toLaunchLimits({ [name]: String(toNumber(ceilingText) + 1) }), name)
+		}
+	}
+})
+
+test("a limits snapshot missing any setting in the guide's table keeps the last accepted limits", async () => {
+	const complete = Object.fromEntries(requiredLimitSettings.map((name) => [name, "1"]))
+	for (const missing of requiredLimitSettings) {
+		const { [missing]: _, ...values } = complete
+		const settings = new LaunchSettings({}, "fixture", async () => Response.json(values))
+		await assert.rejects(settings.refresh(), /Incomplete limits configuration/, missing)
+		assert.deepEqual(settings.current, toLaunchLimits({}), missing)
+	}
+
+	// check that a complete snapshot gives the menu settings it leaves out their defaults
+	const settings = new LaunchSettings({}, "fixture", async () => Response.json(complete))
+	await settings.refresh()
+	assert.equal(settings.current.dailyMicros, 1e6)
+	assert.equal(settings.current.githubQuotaFloor, toLaunchLimits({}).githubQuotaFloor)
 })

@@ -1,6 +1,7 @@
 import { NodeAdapter, pending, skippedUpgrade } from "../checks/checkProject.ts"
+import { confirmBaselineTests } from "../checks/confirmCheck.ts"
 import { inspectUpgrade } from "../checks/inspectUpgrade.ts"
-import { preservePartialReport, retainCompletedChecks } from "../checks/preservePartialReport.ts"
+import { preservePartialReport, retainCompletedChecks, type SpentWindow } from "../checks/preservePartialReport.ts"
 import { sizeBytes } from "../checks/readUpgradeEvidence.ts"
 import type { InspectionContext } from "../collectEvents.ts"
 import type { InspectionReport, Sandbox } from "../contracts.ts"
@@ -87,7 +88,7 @@ export async function inspectProject({
 		}
 		if (inspectionReport.baseline.install.status === "passed") {
 			inspectionReport.baseline.typecheck = await adapter.typecheck()
-			inspectionReport.baseline.tests = await adapter.test()
+			inspectionReport.baseline.tests = await confirmBaselineTests(await adapter.test(), () => adapter.test())
 
 			// retain baseline test coverage for independent patch checks
 			if (engine) {
@@ -96,10 +97,19 @@ export async function inspectProject({
 			}
 		}
 
+		// size later checks and the Inspection's window from the Baseline
+		const targetEnd = context.finishBaseline(inspectionReport.baseline)
+		if (engine) {
+			engine.growWindow(context, targetEnd)
+		} else {
+			context.growWindow(targetEnd)
+		}
+
 		// Finish each upgrade and its optional adoption before starting the next.
 		await inspectSelected({ context, adapter, inspectionReport, sandbox, engine, previous })
 	} catch (error) {
-		preservePartialReport({ report: inspectionReport, error, activeUpgrade: context.upgradeId })
+		const window = toSpentWindow(context, Boolean(engine))
+		preservePartialReport({ report: inspectionReport, error, activeUpgrade: context.upgradeId, window })
 	} finally {
 		// clear the upgrade identity before returning the partial report
 		context.upgradeId = undefined
@@ -178,4 +188,13 @@ async function inspectSelected({
 		})
 		await engine?.inspect(context, adapter, sandbox, inspectionReport, report)
 	}
+}
+
+// the Inspection's limit, its value and how long it ran, once its own window is spent
+function toSpentWindow(context: InspectionContext, hasModels: boolean): SpentWindow | undefined {
+	if (Date.now() < context.end - context.cleanupMs) {
+		return undefined
+	}
+	const limit = hasModels ? "inspectionTime" : "inspectionTimeWithoutModels"
+	return { limit, valueMs: context.end - context.started, ranMs: Date.now() - context.started }
 }

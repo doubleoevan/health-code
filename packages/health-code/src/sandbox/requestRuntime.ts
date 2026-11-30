@@ -1,5 +1,5 @@
 import { ApiError, type Runta } from "@runta/runta-sdk"
-import { checkOperation } from "../collectEvents.ts"
+import { checkOperation } from "../boundOperation.ts"
 import { type CommandResult, InspectionError, type Operation, SandboxUnavailableError } from "../contracts.ts"
 import { redactSecrets } from "../redactSecrets.ts"
 export type Runtime = Awaited<ReturnType<Runta["runtimes"]["create"]>>
@@ -83,10 +83,10 @@ export async function checked(
 	runtime: Runtime,
 	argv: string[],
 	options: Operation,
-	requireFullOutput = false,
+	output: { isFullOutputRequired?: boolean; maxBytes?: number } = {},
 ): Promise<string> {
-	const result = await exec(runtime, argv, options)
-	if (result.stdoutTruncated && requireFullOutput) {
+	const result = await exec(runtime, argv, options, output.maxBytes)
+	if (result.stdoutTruncated && output.isFullOutputRequired) {
 		throw new InspectionError("output-limit", "Project file exceeds the read limit")
 	}
 

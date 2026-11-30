@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events"
-import { InspectionError, toRepositoryUrl, type UpgradeFeatures } from "health-code"
+import { limitSettings, toRepositoryUrl, type UpgradeFeatures } from "health-code"
 import type { SiteEvent } from "../report.ts"
 import type { AdmissionRequest, LaunchService } from "./admitInspections.ts"
 import { ReleaseFeatureCache } from "./cacheReleaseFeatures.ts"
@@ -8,9 +8,11 @@ import { type InspectionChoice, type InspectionSource, SiteError } from "./inspe
 import type { LaunchLimits } from "./launchLimits.ts"
 import { logInspection } from "./logInspection.ts"
 import { type InspectionOutput, publishReport } from "./publishReport.ts"
+import { SandboxSweeps } from "./reclaimSandboxes.ts"
 import { AdmissionError, toUtcDay } from "./recordAdmissions.ts"
-import { InspectionStops, stoppedMessage } from "./stopInspections.ts"
-import type { InspectionStore } from "./storeInspections.ts"
+import { recordInspectionEnd } from "./recordInspectionEnd.ts"
+import { InspectionStops } from "./stopInspections.ts"
+import type { InspectionStore, TerminalState } from "./storeInspections.ts"
 
 // coordinate queued inspections and notify subscribers when their state changes
 export class Inspections {
@@ -21,16 +23,15 @@ export class Inspections {
 
 	// Share pending release requests for the same package versions.
 	private readonly featureLookups = new ReleaseFeatureCache()
-	private sweeping = false
-	private inventoryHealthy = true
+	private readonly sweeps: SandboxSweeps
 	private maintenanceHealthy = true
-	private cleanupRevision = 0
 	private lifecycle = 0
 
-	// Track live leases independently of durable inspection state.
+	// track running executions independently of durable inspection state
 	private active = 0
 	private ready = false
-	private readonly leases = new Map<string, number>()
+	private isShuttingDown = false
+	private readonly executions = new Set<Promise<void>>()
 	constructor(
 		readonly store: InspectionStore,
 		private readonly source: InspectionSource,
@@ -41,6 +42,13 @@ export class Inspections {
 			throw new Error("Invalid inspection concurrency")
 		}
 		this.stops = new InspectionStops(store)
+		this.sweeps = new SandboxSweeps({
+			store,
+			source,
+			launch,
+			readLifecycle: () => this.lifecycle,
+			onInventoryChecked: () => this.drain(),
+		})
 		this.upgradeMenuBuilds = new UpgradeMenuBuilds(store, source, this.changes, launch)
 		this.changes.setMaxListeners(0)
 	}
@@ -55,21 +63,21 @@ export class Inspections {
 		return this.featureLookups.read(target, (upgrade) => this.source.features!(upgrade))
 	}
 
-	// Expose completion of startup cleanup to the readiness probe.
+	// Expose completion of the startup sweep to the readiness probe.
 	get recovered(): boolean {
 		return this.ready
 	}
 
-	// Require both inventory and accounting to be healthy before offering a paid slot.
+	// Require both the runtime inventory and accounting to be healthy before offering a paid slot.
 	private get workerAvailable(): boolean {
-		return this.ready && this.inventoryHealthy && this.maintenanceHealthy
+		return this.ready && this.sweeps.isInventoryHealthy && this.maintenanceHealthy
 	}
 	get paused(): boolean {
 		if (!this.launch) {
 			return false
 		}
 
-		// Account for pending reservations when showing the daily budget.
+		// Account for pending reservations when showing the daily cost budget.
 		const { current, available } = this.launch.settings
 		return (
 			!this.workerAvailable ||
@@ -106,7 +114,7 @@ export class Inspections {
 		const lifecycle = ++this.lifecycle
 
 		// Defer claims until the previous worker’s runtimes have been reconciled.
-		await this.recoverAtStartup(lifecycle, sleep)
+		await this.sweeps.recoverAtStartup(lifecycle, sleep)
 		if (lifecycle !== this.lifecycle) {
 			return
 		}
@@ -148,96 +156,14 @@ export class Inspections {
 			this.timers.push(setInterval(() => void refresh(), 60000).unref())
 		}
 
-		// Reap for every worker that can allocate a sandbox.
-		this.timers.push(setInterval(() => void this.reap(), 300000).unref())
+		// sweep for every worker that can allocate a sandbox
+		this.timers.push(setInterval(() => void this.sweep(), 300000).unref())
 		this.ready = true
 		this.drain()
 	}
-	private async recoverAtStartup(lifecycle: number, sleep: (milliseconds: number) => Promise<void>): Promise<void> {
-		let delay = 1000
-
-		// fail the builds the previous process left, once, so a retry leaves this process's builds alone
-		this.store.upgradeMenus.interrupt()
-
-		// retry deployment cleanup before accepting queued work
-		for (;;) {
-			try {
-				this.launch?.resumeQueued(this.store)
-				const interrupted = this.store.interrupt()
-
-				// Record interrupted inspections before reconciling their runtimes.
-				if (this.launch) {
-					for (const row of interrupted) {
-						logInspection({ row, state: "interrupted", durationMs: row.durationMs })
-					}
-				}
-
-				// Verify provider inventory before settling abandoned reservations.
-				const remaining = await this.source.recover()
-				if (lifecycle !== this.lifecycle) {
-					return
-				}
-
-				// Release the old holds only after inventory confirms deletion.
-				if (remaining !== 0) {
-					throw new Error("Cleanup still pending")
-				}
-				this.store.admission.closeInterrupted()
-				break
-			} catch {
-				// back off between recovery attempts for up to one minute
-				console.error("Deployment sandbox cleanup failed. Retrying before starting inspections.")
-				await sleep(delay)
-
-				// Drop the retry when recovery belongs to a stopped worker.
-				if (lifecycle !== this.lifecycle) {
-					return
-				}
-				delay = Math.min(60000, delay * 2)
-			}
-		}
-	}
-
-	// Skip overlapping inventory sweeps.
-	async reap(now = Date.now()): Promise<void> {
-		if (this.sweeping) {
-			return
-		}
-		this.sweeping = true
-		const revision = this.cleanupRevision
-		const lifecycle = this.lifecycle
-		const createdBefore = now - (this.source.maxDurationMs ?? 1800000) - 60000
-
-		// An active lease expires after the worker deadline and teardown allowance.
-		const liveInspectionIds = new Set(
-			[...this.leases].filter(([, started]) => started >= createdBefore).map(([id]) => id),
-		)
-		try {
-			const remaining = await this.source.recover({ liveInspectionIds, createdBefore })
-
-			// Discard inventory taken before a newer cleanup failure or worker restart.
-			if (revision !== this.cleanupRevision || lifecycle !== this.lifecycle) {
-				return
-			}
-
-			// Settle interrupted work only after the scoped inventory confirms deletion.
-			this.inventoryHealthy = remaining === 0
-			if (this.inventoryHealthy) {
-				this.store.admission.closeInterrupted(createdBefore)
-			}
-			this.drain()
-		} catch {
-			// Discard a late failure from a stopped worker.
-			if (lifecycle !== this.lifecycle) {
-				return
-			}
-
-			// Keep paid admission closed until a fresh inventory succeeds.
-			this.inventoryHealthy = false
-			console.error("Scheduled deployment sandbox cleanup failed. Retrying next sweep.")
-		} finally {
-			this.sweeping = false
-		}
+	// sweep the deployment's runtimes now
+	sweep(now = Date.now()): Promise<void> {
+		return this.sweeps.sweep(now)
 	}
 
 	// stop one inspection and wake its subscribers
@@ -245,6 +171,22 @@ export class Inspections {
 		this.stops.stop(id)
 		this.changes.emit(id)
 		this.changes.emit("queue")
+	}
+
+	/**
+	 * Closes admission, stops every running Inspection through the stop path and waits up to the grace period for each
+	 * to record its settlement, then stops the worker. Stopping the worker ends the retry loop that writes the settlement.
+	 */
+	async shutDown(graceMs: number): Promise<void> {
+		this.ready = false
+		this.isShuttingDown = true
+		for (const id of this.stops.runningIds()) {
+			this.stopInspection(id)
+		}
+
+		// wait for each to record its settlement, then stop the worker
+		await Promise.race([Promise.allSettled(this.executions), Bun.sleep(graceMs)])
+		this.stop()
 	}
 
 	stop(): void {
@@ -281,7 +223,7 @@ export class Inspections {
 				launch &&
 				(!launch.configured ||
 					!launch.settings.available ||
-					// Recheck funding against all current holds at the moment of dispatch.
+					// Recheck funding against all current reservations at the moment of dispatch.
 					launch.settings.current.maxCostUsd <= 0 ||
 					!this.store.admission.canDispatch(launch.settings.current.dailyMicros))
 			) {
@@ -307,11 +249,23 @@ export class Inspections {
 
 			// notify subscribers and refill the slot when execution settles
 			this.changes.emit(row.id)
-			void this.execute(row).finally(() => {
+			const execution: Promise<void> = this.execute(row).finally(() => {
+				this.executions.delete(execution)
 				this.active--
 				this.drain()
 			})
+
+			// keep the execution so a shutdown can wait for it
+			this.executions.add(execution)
 		}
+	}
+
+	// name how an Inspection that threw ended: interrupted by a shutdown, stopped by a visitor or failed
+	private toTerminalState(id: string): TerminalState {
+		if (this.isShuttingDown) {
+			return "interrupted"
+		}
+		return this.stops.isStopping(id) ? "stopped" : "failed"
 	}
 
 	// Compare the worker and settings that admitted this claim with their current state.
@@ -351,7 +305,7 @@ export class Inspections {
 			// Register the library identity as soon as its first event arrives.
 			if (event.type === "inspection.started") {
 				libraryId = event.inspectionId
-				this.leases.set(libraryId, started)
+				this.sweeps.lease(libraryId, started)
 			}
 			this.store.append(row.id, event)
 			this.changes.emit(row.id)
@@ -383,7 +337,7 @@ export class Inspections {
 				return
 			}
 			dispatched = true
-			const deadlineSignal = AbortSignal.timeout(this.source.maxDurationMs ?? 1800000)
+			const deadlineSignal = AbortSignal.timeout(this.source.maxDurationMs ?? limitSettings.siteInspectionTime.ceiling)
 
 			// Verify checkout identity before publishing a cached report.
 			let output: InspectionOutput
@@ -394,11 +348,12 @@ export class Inspections {
 					settings: limits,
 					signal: AbortSignal.any([deadlineSignal, stopSignal]),
 					reuseUpgrade: this.store.upgrades.reader(row.id),
+					onUsage: (usage) => this.store.spend.record(row.id, usage),
 				})
 			} finally {
-				// Let inventory reclaim a failed deletion even while terminal writes retry.
+				// let the sweep reclaim a failed deletion even while terminal writes retry
 				if (libraryId) {
-					this.leases.delete(libraryId)
+					this.sweeps.release(libraryId)
 				}
 			}
 
@@ -425,65 +380,23 @@ export class Inspections {
 				})
 			}
 		} catch (error) {
-			await this.recordFailure({ row, error, started, dispatched, lifecycle })
+			// name the outcome, then record it until SQLite accepts the terminal updates
+			await recordInspectionEnd({
+				store: this.store,
+				launch: this.launch,
+				sweeps: this.sweeps,
+				row,
+				error,
+				state: this.toTerminalState(row.id),
+				started,
+				dispatched,
+				isCurrent: () => lifecycle === this.lifecycle,
+				onAccountingUnavailable: () => this.pauseAccounting(),
+			})
 		} finally {
 			// forget the stop request before waking subscribers
 			this.stops.unregister(row.id)
 			this.changes.emit(row.id)
 		}
 	}
-
-	private async recordFailure(input: {
-		row: { id: string; repositoryUrl: string }
-		error: unknown
-		started: number
-		dispatched: boolean
-		lifecycle: number
-	}): Promise<void> {
-		const { row, error, started, dispatched, lifecycle } = input
-
-		// name the outcome before any write can release this slot
-		const failure = error instanceof InspectionError ? error : undefined
-		const state = this.stops.isStopping(row.id) ? "stopped" : "failed"
-		const message = toFailureMessage(error, state)
-
-		// Invalidate inventory before any fallible writes can release this slot.
-		if (failure && (failure.cleanupId || failure.runtimeUsage?.runtimes.some((item) => !item.deleted))) {
-			this.cleanupRevision++
-			this.inventoryHealthy = false
-		}
-
-		let delay = 1000
-		while (lifecycle === this.lifecycle) {
-			try {
-				this.store.fail({ id: row.id, state, dispatched, failure, message })
-
-				// Emit the terminal log after the transaction commits.
-				if (this.launch) {
-					logInspection({
-						row,
-						state,
-						durationMs: Date.now() - started,
-						usage: failure?.runtimeUsage,
-					})
-				}
-				break
-			} catch {
-				// Retain the slot and reservation until SQLite accepts the terminal updates.
-				this.pauseAccounting()
-				await Bun.sleep(delay)
-				delay = Math.min(delay * 2, 60000)
-			}
-		}
-	}
-}
-
-// keep internal diagnostics out of the public message
-function toFailureMessage(error: unknown, state: "failed" | "stopped"): string {
-	if (state === "stopped") {
-		return stoppedMessage
-	}
-	return error instanceof SiteError
-		? error.message
-		: "The inspection could not finish. Review the recorded steps and start a new inspection."
 }

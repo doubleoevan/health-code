@@ -2,6 +2,7 @@ import { isAbsolute, normalize } from "node:path"
 import { stripVTControlCharacters } from "node:util"
 import { XMLParser } from "fast-xml-parser"
 import type { TestCase, TestCounts, TestInventory } from "../src/contracts.ts"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
 import { jsonCaseName, xmlCaseName } from "../src/patches/testCaseName.ts"
 
 type Suite = {
@@ -34,11 +35,18 @@ function toCaseStatus(test: NonNullable<Suite["testcase"]>[number]): TestCase["s
 }
 
 /**
+ * Reads a test report as Bun's JUnit XML or as a Jest or Vitest JSON report, whichever the text holds.
+ */
+export function toInventory({ text, stderr, root }: { text: string; stderr: string; root: string }): TestInventory {
+	return text.trimStart().startsWith("<") ? collectBunInventory(text, stderr) : collectJsonInventory(text, root)
+}
+
+/**
  * Reconciles the Bun reporter with its separately reported file loading errors.
  */
 export function collectBunInventory(xml: string, stderr: string): TestInventory {
 	if (/<!DOCTYPE/i.test(xml)) {
-		throw new Error("Unexpected report declaration")
+		throw new Error(guestFailureReasons.unexpectedReportDeclaration)
 	}
 	const parsed = new XMLParser({
 		ignoreAttributes: false,
@@ -51,7 +59,7 @@ export function collectBunInventory(xml: string, stderr: string): TestInventory 
 	// require a suite list before counting test cases
 	const root = parsed.testsuites
 	if (!Array.isArray(root?.testsuite)) {
-		throw new Error("Missing test suites")
+		throw new Error(guestFailureReasons.missingTestSuites)
 	}
 	const cases: TestCase[] = []
 	const discoveredFiles = new Set<string>()
@@ -67,7 +75,7 @@ export function collectBunInventory(xml: string, stderr: string): TestInventory 
 			const file = projectFile(test.file ?? suite.file)
 			discoveredFiles.add(file)
 			if (!test.name) {
-				throw new Error("Unnamed test case")
+				throw new Error(guestFailureReasons.unnamedTestCase)
 			}
 
 			// record the named case and its observed status
@@ -93,7 +101,7 @@ export function collectBunInventory(xml: string, stderr: string): TestInventory 
 	const { errorCount, testFileErrors } = readTestFileErrors(stderr)
 	const terminal = /Ran \d+ tests? across \d+ files?\.[^\n]*\s*(?:error: script [^\n]*\s*)?$/.exec(stderr.trimEnd())
 	if (!terminal || Number(root.tests) !== cases.length) {
-		throw new Error("Incomplete Bun test inventory")
+		throw new Error(guestFailureReasons.incompleteBunInventory)
 	}
 
 	// isolate the final summary paragraph from earlier output
@@ -108,11 +116,14 @@ export function collectBunInventory(xml: string, stderr: string): TestInventory 
 	const observed = Object.fromEntries(
 		[...tail.matchAll(/^\s*(\d+) (pass|skip|todo|fail|error)s?\s*$/gm)].map((match) => [match[2], Number(match[1])]),
 	)
+	// a file that throws while loading adds one failure, and a rejection at module scope adds only its error
+	const loadFailureCount = (observed.fail ?? 0) - counts.failed
 	if (
 		counts.passed !== (observed.pass ?? 0) ||
 		counts.skipped !== (observed.skip ?? 0) ||
 		counts.todo !== (observed.todo ?? 0) ||
-		counts.failed + errorCount !== (observed.fail ?? 0) ||
+		loadFailureCount < 0 ||
+		loadFailureCount > errorCount ||
 		// compare errors from file loading separately from case failures
 		errorCount !== (observed.error ?? 0)
 	) {
@@ -149,7 +160,7 @@ function readTestFileErrors(stderr: string): { errorCount: number; testFileError
 			continue
 		}
 		if (!file) {
-			throw new Error("Unattributed file loading error")
+			throw new Error(guestFailureReasons.unattributedLoadingError)
 		}
 
 		// keep the first useful diagnostic for the current file
@@ -169,7 +180,7 @@ function projectFile(value?: string): string {
 		// exclude control characters that could disguise a reported path
 		[...value].some((char) => char.charCodeAt(0) < 32)
 	) {
-		throw new Error("Unusable test file identity")
+		throw new Error(guestFailureReasons.unusableTestFileIdentity)
 	}
 
 	// use one normalized key per test file
@@ -182,7 +193,7 @@ function projectFile(value?: string): string {
 export function collectJsonInventory(text: string, root = process.cwd()): TestInventory {
 	const report = JSON.parse(text)
 	if (!Array.isArray(report.testResults) || !Number.isSafeInteger(report.numTotalTests)) {
-		throw new Error("Incomplete JSON test inventory")
+		throw new Error(guestFailureReasons.incompleteJsonInventory)
 	}
 
 	// collect case totals and suite failures separately
@@ -195,7 +206,7 @@ export function collectJsonInventory(text: string, root = process.cwd()): TestIn
 		const file = projectFile(String(suite.name ?? "").replace(`${root}/`, ""))
 		discoveredFiles.add(file)
 		if (!Array.isArray(suite.assertionResults)) {
-			throw new Error("Missing test identities")
+			throw new Error(guestFailureReasons.missingTestIdentities)
 		}
 
 		// count each named assertion once
@@ -220,7 +231,7 @@ export function collectJsonInventory(text: string, root = process.cwd()): TestIn
 		counts.passed !== report.numPassedTests ||
 		counts.failed !== report.numFailedTests
 	) {
-		throw new Error("JSON test totals disagree")
+		throw new Error(guestFailureReasons.jsonTotalsDisagree)
 	}
 
 	// return stable file and error ordering
@@ -245,7 +256,7 @@ function toJsonCase(
 ): TestCase {
 	const status = ["pending", "disabled"].includes(assertion.status) ? "skipped" : assertion.status
 	if (!["passed", "failed", "skipped", "todo"].includes(status)) {
-		throw new Error("Unknown JSON test result")
+		throw new Error(guestFailureReasons.unknownJsonResult)
 	}
 	return { file, name: jsonCaseName(assertion), status: status as keyof TestCounts }
 }

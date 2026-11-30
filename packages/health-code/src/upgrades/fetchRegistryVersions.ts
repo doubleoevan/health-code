@@ -1,7 +1,9 @@
 import { z } from "zod"
+import { builtInLimits, limitSettings } from "../limitSettings.ts"
+import { toLimit } from "../readLimitSettings.ts"
 import { readOwnProperty } from "../readOwnProperty.ts"
 import { forEachConcurrently } from "./forEachConcurrently.ts"
-import { mebibyte, ResponseTooLargeError, readBoundedJson } from "./readBoundedJson.ts"
+import { ResponseTooLargeError, readBoundedJson } from "./readBoundedJson.ts"
 import { isExcluded, type ReleaseAge } from "./readCommittedReleaseAge.ts"
 import { selectRegistryVersions } from "./selectRegistryVersions.ts"
 
@@ -20,14 +22,22 @@ export type RegistryOptions = {
 	request?: RegistryRequest
 	signal?: AbortSignal
 
-	// the requests in flight and the largest response the caller's memory allows
+	// the requests in flight and the largest record the caller's memory allows, which replaces both lookups' bounds
 	registryConcurrency?: number
 	maxRegistryResponseBytes?: number
 }
 
-// publish dates need the larger metadata response
-const summaryLookup = { accept: "application/vnd.npm.install-v1+json", timeoutMs: 8000, maxBytes: 32 * mebibyte }
-const datedLookup = { accept: "application/json", timeoutMs: 20000, maxBytes: 48 * mebibyte }
+// publish dates need the larger metadata response. each lookup's timer covers the headers, and the caller's stage the body
+const summaryLookup = {
+	accept: "application/vnd.npm.install-v1+json",
+	headersMs: builtInLimits.registrySummaryHeadersMs,
+	maxBytes: builtInLimits.registrySummaryBytes,
+}
+const datedLookup = {
+	accept: "application/json",
+	headersMs: builtInLimits.registryDatedHeadersMs,
+	maxBytes: limitSettings.registryResponseSize.defaultValue,
+}
 type LookupSettings = typeof summaryLookup
 
 export type RegistryRecord = { versions: Record<string, unknown>; time?: unknown; modified?: unknown }
@@ -53,6 +63,15 @@ export async function fetchRegistryVersions(
 		},
 	})
 	return output
+}
+
+/**
+ * Returns the bound a package's record passed when its lookup was too large: the caller's, or the dated lookup's when
+ * a minimum release age applies to the package and the summary lookup's otherwise.
+ */
+export function toRegistryRecordBound(name: string, options: RegistryOptions): number {
+	const isDated = options.releaseAge && !isExcluded(name, options.releaseAge)
+	return options.maxRegistryResponseBytes ?? (isDated ? datedLookup : summaryLookup).maxBytes
 }
 
 /**
@@ -140,16 +159,25 @@ async function requestRecord({
 	lookup,
 	options,
 }: RecordRequestOptions): Promise<RegistryRecord | RegistryFailure> {
-	// bound the request by the lookup's timeout and the caller's stage deadline
-	const timeout = AbortSignal.timeout(lookup.timeoutMs)
-	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+	// bound the headers by the lookup's timer and the whole request by the caller's stage, or the registry default
+	const headerTimeout = new AbortController()
+	const timer = setTimeout(() => headerTimeout.abort(), lookup.headersMs)
+	const stageSignal = options.signal ?? AbortSignal.timeout(limitSettings.registry.defaultValue)
+	const signal = AbortSignal.any([stageSignal, headerTimeout.signal])
 	const request = options.request ?? fetch
+
+	// read the caller's record bound, or the lookup's own
+	const maxBytes =
+		options.maxRegistryResponseBytes === undefined
+			? lookup.maxBytes
+			: toLimit("registryResponseSize", options.maxRegistryResponseBytes)
 	try {
 		const response = await request(`https://registry.npmjs.org/${encodeURIComponent(name)}`, {
 			headers: { accept: lookup.accept },
 			redirect: "error",
 			signal,
 		})
+		clearTimeout(timer)
 
 		// Release the connection before this worker takes another package.
 		if (!response.ok) {
@@ -157,9 +185,8 @@ async function requestRecord({
 			return "unavailable"
 		}
 
-		// read the response within the smaller of the lookup's bound and the caller's
-		const maxBytes = Math.min(lookup.maxBytes, options.maxRegistryResponseBytes ?? lookup.maxBytes)
-		const record = (await readBoundedJson(response, maxBytes)) as { versions?: unknown } | null
+		// read the response within its bound
+		const record = (await readBoundedJson(response, { maxBytes })) as { versions?: unknown } | null
 
 		// reject a response without a versions map
 		const versions = record?.versions
@@ -167,20 +194,31 @@ async function requestRecord({
 			return "unavailable"
 		}
 
-		// return the whole record
-		return record as RegistryRecord
+		// keep only each release's deprecation, so a large record is not held whole while the menu builds
+		const releases = Object.entries(versions).map(([version, release]) => [version, toCompactRelease(release)])
+		return { ...(record as RegistryRecord), versions: Object.fromEntries(releases) }
 	} catch (error) {
-		return toLookupFailure(error, { lookup, options, timeout })
+		// name the timeout that applied to this lookup
+		const timeout = options.signal ? headerTimeout.signal : AbortSignal.any([headerTimeout.signal, stageSignal])
+		return toLookupFailure(error, { options, timeout })
+	} finally {
+		clearTimeout(timer)
 	}
+}
+
+// keep a release's deprecation alone
+function toCompactRelease(release: unknown): { deprecated?: unknown } {
+	const deprecated = readOwnProperty(release, "deprecated")
+	return deprecated === undefined ? {} : { deprecated }
 }
 
 // classify why a registry request produced no record
 function toLookupFailure(
 	error: unknown,
-	{ lookup, options, timeout }: { lookup: LookupSettings; options: RegistryOptions; timeout: AbortSignal },
+	{ options, timeout }: { options: RegistryOptions; timeout: AbortSignal },
 ): RegistryFailure {
-	// report a response over a limit the caller set as too large, which is a stable answer for that caller
-	if (error instanceof ResponseTooLargeError && options.maxRegistryResponseBytes !== undefined) {
+	// report a record past its bound as too large. a retry under the same bound gives the same answer
+	if (error instanceof ResponseTooLargeError) {
 		return "too-large"
 	}
 

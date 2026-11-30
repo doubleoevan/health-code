@@ -1,0 +1,36 @@
+/* the header with the logo, its links and its controls */
+.site-header {
+	padding: 1.35rem 0;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: var(--block-gap);
+	white-space: nowrap;
+}
+:where(.site-header) a {
+	font-weight: 750;
+	text-decoration: none;
+	font-size: 1.25rem;
+	color: var(--ink);
+	letter-spacing: -0.045em;
+}
+.site-header a {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--inline-gap);
+	font-family: "JetBrains Mono", monospace;
+}
+.logo-cross {
+	fill: var(--brand-green);
+}
+.wordmark-accent,
+:is(.steps, .timeline) li::marker,
+.dependency-heading span {
+	color: var(--brand-green);
+}
+@media (prefers-color-scheme: light) {
+	.site-header a {
+		color: #000;
+	}
+}

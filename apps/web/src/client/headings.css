@@ -1,0 +1,102 @@
+/* the landing page, its steps and the page headings */
+.steps {
+	padding-left: 1.65rem;
+	margin: var(--section-gap) 0;
+}
+.steps li {
+	padding: 0.23rem 0 0.23rem 0.35rem;
+}
+.steps li::marker {
+	font:
+		700 0.95rem "JetBrains Mono",
+		monospace;
+}
+.home {
+	padding-bottom: clamp(3rem, 10vh, 8rem);
+}
+.landing,
+.inspection-heading {
+	padding-top: clamp(3rem, 10vh, 8rem);
+}
+.landing h1,
+.inspection-heading h1 {
+	margin-top: 0;
+}
+.landing {
+	max-width: 52rem;
+	margin-inline: auto;
+	text-align: center;
+}
+.landing :is(h1, .intro, form) {
+	margin-inline: auto;
+}
+.landing h1 > span {
+	display: block;
+}
+.landing .steps {
+	width: fit-content;
+	max-width: 40rem;
+	margin-inline: auto;
+	text-align: start;
+}
+.intro {
+	text-align: start;
+	font-size: 1.18rem;
+	max-width: 38rem;
+	color: var(--muted);
+}
+h1,
+h2,
+h3,
+h4 {
+	font-family: "Space Grotesk", system-ui, sans-serif;
+	line-height: 1.08;
+	text-wrap: balance;
+}
+h1 {
+	font-weight: 700;
+	font-size: clamp(2.5rem, 6vw, 4.6rem);
+	letter-spacing: -0.03em;
+	margin: var(--section-gap) 0 var(--block-gap);
+}
+.inspection-heading {
+	width: fit-content;
+	max-width: 100%;
+	margin-inline: auto;
+}
+.inspection-heading nav {
+	margin-bottom: var(--block-gap);
+}
+.inspection-heading nav a {
+	text-decoration: none;
+}
+.inspection-heading h1,
+.inspection-heading h1::selection {
+	background: transparent;
+}
+.inspection-heading h1::selection {
+	color: var(--brand-green);
+}
+.inspection-heading .shimmer {
+	background: linear-gradient(100deg, var(--brand-green) 40%, var(--shimmer) 50%, var(--brand-green) 60%) 100% 0 / 250%;
+	background-clip: text;
+	color: transparent;
+	animation: shimmer 2.5s linear infinite;
+}
+@keyframes shimmer {
+	to {
+		background-position: 0 0;
+	}
+}
+.landing h1 {
+	max-width: 19ch;
+	font-size: clamp(2.3rem, 5.3vw, 4.4rem);
+}
+h2 {
+	font-size: 1.3rem;
+	margin: var(--section-gap) 0 var(--block-gap);
+}
+h3 {
+	font-size: 1.25rem;
+	margin: 0;
+}

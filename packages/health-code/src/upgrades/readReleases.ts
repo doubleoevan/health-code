@@ -1,10 +1,12 @@
 import { gt, lte, valid } from "semver"
 import { z } from "zod"
 import type { Upgrade } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { readBoundedJson } from "./readBoundedJson.ts"
 
+// the largest release page and the most pages one lookup reads
 const maxReleaseBytes = 4 * 1024 * 1024
-const maxReleasePages = 8
+const maxReleasePages = 16
 
 export type ReleaseNote = { source: string; text: string; workspaces: string[] }
 type Options = {
@@ -34,7 +36,7 @@ export async function readReleases({
 	request = fetch,
 }: Options): Promise<{ notes: ReleaseNote[]; gaps: string[] }> {
 	// share the release lookup deadline with caller cancellation
-	const timeout = AbortSignal.timeout(15000)
+	const timeout = AbortSignal.timeout(builtInLimits.releaseNotesMs)
 	const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout
 	const notes: ReleaseNote[] = []
 	const gaps: string[] = []
@@ -46,7 +48,9 @@ export async function readReleases({
 			await response.body?.cancel()
 			throw new Error()
 		}
-		const info = (await readBoundedJson(response, maxReleaseBytes)) as { repository?: string | { url?: string } }
+		const info = (await readBoundedJson(response, { maxBytes: maxReleaseBytes })) as {
+			repository?: string | { url?: string }
+		}
 
 		// extract the published github repository identity
 		const address = (typeof info.repository === "string" ? info.repository : info.repository?.url) ?? ""
@@ -161,7 +165,7 @@ async function readReleasePage(options: {
 		const gap = `GitHub releases unavailable (${response.status})`
 		return response.status === 401 || response.status === 403 ? { gap, isRejected: true } : { gap }
 	}
-	const json = await readBoundedJson(response, maxReleaseBytes)
+	const json = await readBoundedJson(response, { maxBytes: maxReleaseBytes })
 	if (!githubToken) {
 		// parse public releases and advance full pages
 		const releases = z.array(release).parse(json)

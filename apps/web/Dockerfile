@@ -12,4 +12,6 @@ RUN mkdir -p /data && chown bun:bun /data
 USER bun
 ENV NODE_ENV=production
 EXPOSE 3000
-CMD ["bun","run","--cwd","apps/web","start"]
+# run the server as PID 1 so it receives the platform's SIGTERM
+WORKDIR /app/apps/web
+CMD ["bun","src/server/server.ts"]

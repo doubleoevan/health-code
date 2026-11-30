@@ -1,5 +1,9 @@
 import { expect } from "bun:test"
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 import type { UpgradeFeatures } from "health-code"
 import { replayRepositoryUrl } from "../report.ts"
@@ -146,7 +150,7 @@ test("a partial report caches only the exact completed upgrade and links its pro
 			head: { repositoryId: "fixture", sizeKiB: 1, revision: report.repository.commit },
 			key: JSON.stringify(["fixture", report.repository.commit, "library", release, limit]),
 			identity: { visitor: "visitor", network: "network" },
-			limits: toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "50" }),
+			limits: toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "50", HEALTH_CODE_MAX_COST_USD: "5" }),
 			now: Date.now(),
 			enqueue: () => store.enqueue(replayRepositoryUrl),
 		}).id
@@ -166,6 +170,46 @@ test("a partial report caches only the exact completed upgrade and links its pro
 	assert.equal(lookup(report.repository, { ...finished, from: { ".": "0.1.0" } }), undefined)
 	assert.equal(store.upgrades.reader(admit("new", 3))(report.repository, finished), undefined)
 	store.database.close()
+})
+
+test("a reused upgrade reads a large Patch back from its file, and is not reused once the file is gone", async () => {
+	const folder = mkdtempSync(join(tmpdir(), "health-code-reuse-"))
+	const store = new InspectionStore(join(folder, "inspections.sqlite"))
+	try {
+		// give the finished upgrade a 2 MiB Patch
+		const output = await createReplaySource(async () => {}).inspect(replayRepositoryUrl, () => {})
+		const { report } = output
+		const finished = report.upgrades[0]!
+		const patch = finished.patches.find((item) => item.role === "upgrade")!
+		const mailbox = `From widget\n${"x".repeat(2 * 1024 * 1024)}`
+		const digest = createHash("sha256").update(mailbox).digest("hex")
+		finished.patches = [{ ...patch, id: digest, digest, mailbox, prerequisite: undefined }]
+
+		// admit the original and a retry in the same scope
+		const admit = (): string =>
+			store.admission.admit({
+				head: { repositoryId: "fixture", sizeKiB: 1, revision: report.repository.commit },
+				key: JSON.stringify(["fixture", report.repository.commit, "library", "release", 2]),
+				identity: { visitor: "visitor", network: "network" },
+				limits: toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "50", HEALTH_CODE_MAX_COST_USD: "5" }),
+				now: Date.now(),
+				enqueue: () => store.enqueue(replayRepositoryUrl),
+			}).id
+		const original = admit()
+		store.finish(original, publishReport(output, "MIT"))
+		store.database
+			.query("UPDATE admissions SET cacheKey=json_insert(cacheKey,'$[#]','released') WHERE id=?")
+			.run(original)
+		const lookup = store.upgrades.reader(admit())
+
+		// restore the mailbox from its file, then decline once the file is removed
+		assert.equal(lookup(report.repository, finished)?.patches[0]?.mailbox, mailbox)
+		rmSync(join(folder, "patches", `${digest}.patch`))
+		assert.equal(lookup(report.repository, finished), undefined)
+	} finally {
+		store.database.close()
+		rmSync(folder, { recursive: true, force: true })
+	}
 })
 
 test("an upgrade menu joins only the ready target from the current checkout and release", async () => {
@@ -295,12 +339,12 @@ test("release notes lookups stop at the hourly allowance and resume in the next 
 
 	// read a different release on each lookup
 	const read = (index: number): Promise<unknown> => cache.read({ ...target, to: `1.3.${index}` }, load)
-	for (let index = 0; index < 500; index++) {
+	for (let index = 0; index < 250; index++) {
 		await read(index)
 	}
 
 	// check that the next lookup is refused and one in the next hour is served
-	await expect(read(500)).rejects.toMatchObject({ status: 503 })
+	await expect(read(250)).rejects.toMatchObject({ status: 503 })
 	now += 3600000
-	await expect(read(500)).resolves.toBeDefined()
+	await expect(read(250)).resolves.toBeDefined()
 })

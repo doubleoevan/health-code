@@ -1,0 +1,38 @@
+/* the color and spacing tokens, the page font and the base page layout */
+:root {
+	color-scheme: light dark;
+	--glow: #3ee07a;
+	--section-gap: 2rem;
+	--block-gap: 1rem;
+	--inline-gap: 0.5rem;
+	--paper: #faf9f7;
+	--ink: #201f20;
+	--muted: #565458;
+	--rule: #ccc8c8;
+	--panel: #fff;
+	--brand-green: #16853c;
+	--accent: color-mix(in srgb, var(--brand-green) 78%, black);
+	--wash: #e8f5ec;
+	--shimmer: color-mix(in srgb, var(--brand-green) 45%, white);
+	font:
+		16px / 1.55 "IBM Plex Sans",
+		system-ui,
+		sans-serif;
+	background: var(--paper);
+	color: var(--ink);
+}
+* {
+	box-sizing: border-box;
+}
+body {
+	margin: 0;
+}
+:where(p, ul, ol, dl, blockquote, h4) {
+	margin-block: var(--block-gap);
+}
+main {
+	overflow-wrap: anywhere;
+	max-width: 69rem;
+	margin: auto;
+	padding: 0 clamp(1.25rem, 5vw, 5rem) 5rem;
+}

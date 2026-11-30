@@ -61,12 +61,20 @@ export async function fitAgentPrompt({
 	}
 }
 
-// place files named by the checks or feature match first, then the smallest files
-function rankFiles({ diagnostics, files, match }: AgentPromptEvidence): [string, string][] {
+// place files named by the latest turn's evidence first, then by the checks or feature match, then the smallest files
+function rankFiles({ diagnostics, files, match, lastEvidence }: AgentPromptEvidence): [string, string][] {
+	const latestEvidence = typeof lastEvidence === "string" ? lastEvidence : ""
 	const references = diagnostics + JSON.stringify(match ?? "")
-	const isNamed = (file: string): number => Number(references.includes(file))
+
+	// rank a file named by the latest evidence 2, by the checks or the feature match 1, and any other 0
+	const rank = (file: string): number => {
+		if (latestEvidence.includes(file)) {
+			return 2
+		}
+		return references.includes(file) ? 1 : 0
+	}
 	return Object.entries(files).sort(
-		([a, left], [b, right]) => isNamed(b) - isNamed(a) || left.length - right.length || a.localeCompare(b),
+		([a, left], [b, right]) => rank(b) - rank(a) || left.length - right.length || a.localeCompare(b),
 	)
 }
 

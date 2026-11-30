@@ -127,7 +127,7 @@ test("an oversized registry response is cancelled while other lookups succeed", 
 			url.endsWith("/large") ? new Response(large) : Response.json({ versions: { "1.1.0": {} } }),
 	})
 	assert.ok(cancelled)
-	assert.equal(result.large, "unavailable")
+	assert.equal(result.large, "too-large")
 	assert.deepEqual(result.small, ["1.1.0"])
 })
 
@@ -213,4 +213,22 @@ test("a host deadline returns the partial report and deletes the busy sandbox", 
 
 	// A missing package may have the same name as a property on Object.prototype.
 	assert.deepEqual(selectUpgrades(project, {}, 1).selected, [])
+})
+
+test("a registry record keeps only each release's deprecation once parsed", async () => {
+	const { fetchRegistryRecord } = await import("../src/upgrades/fetchRegistryVersions.ts")
+	const release = { readme: "x".repeat(10_000), dist: { tarball: "https://registry.npmjs.org/widget.tgz" } }
+	const answer = await fetchRegistryRecord("widget", {
+		request: async () =>
+			Response.json({
+				modified: "2020-01-01T00:00:00Z",
+				time: { "1.0.0": "2019-01-01T00:00:00Z" },
+				versions: { "1.0.0": release, "1.1.0": { ...release, deprecated: "use 2.x" } },
+			}),
+	})
+
+	// drop every field but the deprecation and keep the dates
+	assert.ok(typeof answer !== "string" && "record" in answer)
+	assert.deepEqual(answer.record.versions, { "1.0.0": {}, "1.1.0": { deprecated: "use 2.x" } })
+	assert.deepEqual(answer.record.time, { "1.0.0": "2019-01-01T00:00:00Z" })
 })

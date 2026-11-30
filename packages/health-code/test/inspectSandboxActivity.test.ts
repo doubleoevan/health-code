@@ -3,6 +3,7 @@ import { test } from "node:test"
 import { inspectSandboxActivity } from "../guest/inspectSandboxActivity.ts"
 import type { Observation } from "../src/index.ts"
 import { buildGuestArguments } from "../src/sandbox/buildGuestArguments.ts"
+import { executeCommand, type Instance } from "../src/sandbox/executeCommand.ts"
 
 test("uses resolved descriptor targets for writes through symlinks", () => {
 	const result = inspectSandboxActivity(
@@ -211,4 +212,53 @@ test("network observation traces all outbound address-bearing calls and keeps un
 	assert.equal(inspect("recvfrom").files.complete, true)
 	assert.equal(inspect("write").files.complete, false)
 	assert.equal(inspect("sendto").connections.complete, false)
+})
+
+test("an install with 250 writes keeps all its findings through the observer reply", async () => {
+	// write 250 files with long paths outside the project
+	const paths = Array.from({ length: 250 }, (_, index) => `/tmp/${"cache-directory/".repeat(16)}file-${index}`)
+	const trace = [
+		'1 execve("/usr/bin/env", [], []) = 0',
+		...paths.map((path) => `1 openat(AT_FDCWD</project>, "${path}", O_WRONLY|O_TRUNC) = 3<${path}>`),
+		...paths.map((path) => `1 write(3<${path}>, "x", 1) = 1`),
+	].join("\n")
+	const reply = JSON.stringify(inspectSandboxActivity(trace, "", "0 packets dropped by kernel", []))
+
+	// return the observer reply within the output limit the host asks for
+	const runtime = {
+		exec: async (argv: string[], { maxOutputBytes }: { maxOutputBytes: number }) => {
+			const stdout = argv.includes("/opt/health-code/observe.mjs") ? reply : ""
+			return {
+				exitCode: 0,
+				stdoutText: stdout.slice(0, maxOutputBytes),
+				stderrText: "",
+				durationMs: 1,
+				stdoutTruncated: stdout.length > maxOutputBytes,
+				stderrTruncated: false,
+			}
+		},
+	} as unknown as Instance["runtime"]
+	const instance: Instance = { runtime, locked: true, updating: false, commands: 0, hosts: [], observations: new Map() }
+	const result = await executeCommand(instance, { argv: ["npm", "install"], timeoutMs: 60_000, observe: true })
+
+	// keep every write in a reply past 64 KiB
+	assert.ok(reply.length > 64 * 1024)
+	const observation = instance.observations.get(result.observationId ?? "")
+	assert.equal(observation?.files.complete, true, observation?.files.reason ?? "")
+	assert.equal(observation?.files.findings.length, 250)
+})
+
+test("the observer keeps 2,000 findings and counts every finding past them without remembering it", () => {
+	const paths = Array.from({ length: 2003 }, (_, index) => `/tmp/file-${index}`)
+	const trace = [
+		'1 execve("/usr/bin/env", [], []) = 0',
+		...[...paths, paths[0]].map((path) => `1 openat(AT_FDCWD</project>, "${path}", O_WRONLY|O_TRUNC) = 3<${path}>`),
+		...paths.map((path) => `1 write(3<${path}>, "x", 1) = 1`),
+	].join("\n")
+	const { files } = inspectSandboxActivity(trace, "", "0 packets dropped by kernel", [])
+	assert.equal(files.findings.length, 2000)
+
+	// count both the open and the write of each of the three files past the limit
+	assert.equal(files.omittedFindings, 6)
+	assert.equal(files.reason, "Finding limit reached")
 })

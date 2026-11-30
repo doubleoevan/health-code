@@ -44,3 +44,17 @@ export async function waitForUpgradeMenu(store: InspectionStore, id: string): Pr
 		throw new Error(`Upgrade menu ${id} is still running`)
 	}
 }
+
+/**
+ * Waits for an asynchronous state transition, checking every 5 ms, and fails after 100 checks unless the caller sets more.
+ */
+export async function waitFor(condition: () => boolean, { attempts = 100 }: { attempts?: number } = {}): Promise<void> {
+	// limit how long an asynchronous state transition can take
+	for (let i = 0; i < attempts; i++) {
+		if (condition()) {
+			return
+		}
+		await Bun.sleep(5)
+	}
+	throw new Error("Timed out waiting for inspection state")
+}

@@ -17,6 +17,9 @@ export const continuousIntegrationSetupUrl = "https://github.com/doubleoevan/hea
 export const runtaSignupUrl = "https://dashboard.runta.com/"
 export const replayRepositoryUrl = "https://github.com/example/project"
 
+// what a report without a verified license shows in place of failing test names
+const unlicensedTestNamesMessage = "Failing test names hidden because no open source license was verified."
+
 // include events saved under the previous action name
 type StoredSandboxEvent = Omit<Extract<ModelRequestSandboxEvent, { type: "sandbox.event" }>, "action"> & {
 	action: "model-relay-started"
@@ -69,6 +72,9 @@ export type UpgradeCard = Pick<UpgradeReport, "coverage" | "dependency" | "from"
 	diagnostics: Citation[]
 	sizeBytes?: number
 	patches: PatchLink[]
+
+	// why a tested Patch is not published, such as one past the size limit
+	patchIssue?: string
 }
 
 // combine baseline and upgrade evidence for the public report
@@ -131,7 +137,13 @@ export function toVersionChange({ from, to }: NonNullable<Snapshot["selectedDepe
 	return `${versions} → ${to}`
 }
 
-export function toCheckText(check: CheckResult): string {
+// a Check Result and whether the repository has a verified license
+type CheckTextOptions = { check: CheckResult; isLicensed: boolean }
+
+/**
+ * Describes a Check Result, and names failing tests only for a repository with a verified license.
+ */
+export function toCheckText({ check, isLicensed }: CheckTextOptions): string {
 	if (check.status === "untested") {
 		return check.detail ?? check.reason
 	}
@@ -145,9 +157,10 @@ export function toCheckText(check: CheckResult): string {
 		text += ` · ${passed} passed, ${failed} failed, ${skipped} skipped, ${todo} todo`
 	}
 
-	// Include failing test names alongside measured totals.
+	// include failing test names beside the measured totals, and hide them without a verified license
 	if (check.status === "failed" && check.failingTests.length) {
-		text += ` · ${check.failingTests.map((test) => test.name ?? test.file).join("\n")}`
+		const failingTestNames = check.failingTests.map((test) => test.name ?? test.file).join("\n")
+		text += ` · ${isLicensed ? failingTestNames : unlicensedTestNamesMessage}`
 	}
 	return text
 }
@@ -198,7 +211,7 @@ function toMissingPatchReason({ upgrades, license, baseline, stoppedReason }: Pu
 	const target = isSingle ? "this upgrade" : "these upgrades"
 	const verdicts = upgrades.map((upgrade) => upgrade.verdict)
 
-	// Distinguish a withheld patch from an upgrade without one.
+	// Distinguish an unpublished patch from an upgrade without one.
 	const successes: (Verdict | undefined)[] = ["Passes as is", "Fixed", "Fixed with test changes"]
 	if (!license && verdicts.some((verdict) => successes.includes(verdict))) {
 		return "A tested patch works but can’t be shown here because GitHub found no confirmed open-source license. Run Health Code in CI to get the patch."

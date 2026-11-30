@@ -3,7 +3,14 @@ import { createHash } from "node:crypto"
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import type { PatchOperation } from "../src/agentContracts.ts"
+import { builtInLimits, limitSettings } from "../src/limitSettings.ts"
+import { toPatchExportBytes } from "../src/patches/toPatchExportBytes.ts"
 import { protectedTestFiles } from "./protectTestSupport.ts"
+
+// the largest git output, sized like the host's export reply at the Patch size limit ceiling, and the largest working file
+// the helper handles
+const maxGitOutputBytes = toPatchExportBytes(limitSettings.patchSize.ceiling)
+const maxWorkingFileBytes = 64 * 1024 * 1024
 
 /**
  * Executes a protected Git operation outside the repository process.
@@ -38,7 +45,7 @@ export function managePatch(root: string, request: PatchOperation): string | nul
 				`--git-dir=${source}/.git`,
 				...args,
 			],
-			{ cwd: root, env, input, maxBuffer: 4 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] },
+			{ cwd: root, env, input, maxBuffer: maxGitOutputBytes, stdio: ["pipe", "pipe", "pipe"] },
 		)
 	}
 
@@ -79,7 +86,7 @@ export function managePatch(root: string, request: PatchOperation): string | nul
 	function pathFor(file: string): string {
 		validateFile(file)
 		const path = resolve(work, file)
-		if (realpathSync(path) !== path || !lstatSync(path).isFile() || lstatSync(path).size > 4 * 1024 * 1024) {
+		if (realpathSync(path) !== path || !lstatSync(path).isFile() || lstatSync(path).size > maxWorkingFileBytes) {
 			throw new Error("Unsupported patch file")
 		}
 		return path
@@ -191,7 +198,7 @@ export function managePatch(root: string, request: PatchOperation): string | nul
 			const blob = git(["show", `${request.revision}:${request.file}`])
 
 			// bound the blob before returning it to the model
-			if (blob.length > 65536) {
+			if (blob.length > builtInLimits.maxEditBytes) {
 				throw new Error("File too large")
 			}
 			return blob.toString("utf8")
@@ -199,7 +206,7 @@ export function managePatch(root: string, request: PatchOperation): string | nul
 
 		// apply the same read limit to working files
 		const file = pathFor(request.file)
-		if (lstatSync(file).size > 65536) {
+		if (lstatSync(file).size > builtInLimits.maxEditBytes) {
 			throw new Error("File too large")
 		}
 		return readFileSync(file, "utf8")
@@ -265,7 +272,7 @@ export function managePatch(root: string, request: PatchOperation): string | nul
 		if (request.protectTests) {
 			protectSource(request.file, request.protectTests)
 		}
-		if (Buffer.byteLength(request.contents) > 65536) {
+		if (Buffer.byteLength(request.contents) > builtInLimits.maxEditBytes) {
 			throw new Error("File too large")
 		}
 

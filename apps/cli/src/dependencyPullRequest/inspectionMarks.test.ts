@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { baseCommit, createFakeRepositoryApi, fakeRepository } from "../fixtures/fakeRepositoryApi.ts"
+import { now } from "../fixtures/runPullRequestSteps.ts"
 import { createGithubClient, type GithubClient } from "./githubClient.ts"
 import {
 	addWeekSpend,
@@ -12,7 +13,6 @@ import {
 	writeMark,
 } from "./inspectionMarks.ts"
 
-const now = Date.parse("2026-11-27T12:00:00Z")
 const mark = { dependency: "@scope/widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
 
 function setup(): { client: GithubClient; api: ReturnType<typeof createFakeRepositoryApi> } {
@@ -76,4 +76,19 @@ test("a time names its ISO week in UTC", () => {
 	assert.equal(toIsoWeek(Date.parse("2026-11-29T23:59:59Z")), "2026-W48")
 	assert.equal(toIsoWeek(Date.parse("2026-11-30T00:00:00Z")), "2026-W49")
 	assert.equal(toIsoWeek(Date.parse("2027-01-01T00:00:00Z")), "2026-W53")
+})
+
+test("the week counts all 101 records and fails closed past 1,000", async () => {
+	const { client, api } = setup()
+	for (let index = 0; index < 101; index++) {
+		await addWeekSpend(client, { usd: 1, baseCommit, now })
+	}
+	assert.equal(await readWeekSpend(client, now), 101)
+
+	// a week whose listing passes the bound counts nothing
+	const week = [...api.references.keys()][0]?.replace(/[^/]+$/, "") ?? ""
+	for (let index = 0; index < 900; index++) {
+		api.references.set(`${week}extra-${index}`, "0".repeat(40))
+	}
+	await assert.rejects(readWeekSpend(client, now), /more than 1000 spend records/)
 })

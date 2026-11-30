@@ -1,7 +1,11 @@
-import { checkOperation } from "../collectEvents.ts"
+import { checkOperation } from "../boundOperation.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { buildGuestArguments } from "./buildGuestArguments.ts"
 import { checked, type Runtime } from "./requestRuntime.ts"
+
+// the largest project file a read returns or a write accepts: the bound on edit contents
+const maxProjectFileBytes = builtInLimits.maxEditBytes
 
 // Verify the opened descriptors so renaming a symlink cannot redirect a checked write.
 const projectFile = [
@@ -29,14 +33,14 @@ inside(fd)
 if not stat.S_ISREG(os.fstat(fd).st_mode):
     raise ValueError("Expected a regular file")`,
 
-	// Truncate only the verified descriptor. Reading one extra byte preserves truncation detection.
+	// Truncate only the verified descriptor. The extra byte read passes the host's output bound, which reports truncation.
 	`if mode == "read":
     with os.fdopen(fd, "rb") as source:
-        sys.stdout.buffer.write(source.read(65537))
+        sys.stdout.buffer.write(source.read(${maxProjectFileBytes + 1}))
 else:
     with os.fdopen(fd, "wb") as destination:
         destination.truncate(0)
-        destination.write(sys.stdin.buffer.read(65536))`,
+        destination.write(sys.stdin.buffer.read(${maxProjectFileBytes}))`,
 ].join("\n")
 
 /**
@@ -61,7 +65,7 @@ export function readProjectFile({
 			undefined,
 		).argv,
 		operation,
-		true,
+		{ isFullOutputRequired: true, maxBytes: maxProjectFileBytes },
 	)
 }
 
@@ -81,7 +85,7 @@ export async function writeProjectFile({
 }): Promise<void> {
 	// validate the write target and bound its contents
 	const target = validatedPath(path)
-	if (Buffer.byteLength(contents) > 65536) {
+	if (Buffer.byteLength(contents) > maxProjectFileBytes) {
 		throw new InspectionError("input-limit", "File exceeds input limit")
 	}
 	checkOperation(operation.signal)

@@ -36,15 +36,43 @@ on:
       weekly-cap-usd:
         description: Model and sandbox cost at which the week's inspections stop
         type: number
-        default: 25
+        default: 150
       at-cap:
         description: What a pull request gets at the cap. comment adds one comment, status sets the status only.
         type: string
         default: comment
       timeout-minutes:
-        description: Time limit of the inspection job
+        description: Time limit of the inspection job, up to 350
         type: number
-        default: 75
+        default: 270
+      max-cost-usd:
+        description: Model and sandbox cost of one inspection, up to 500
+        type: number
+        default: 60
+      max-minutes:
+        description: Time limit of one inspection, up to 360. Empty starts at 240 and extends to 8 times the Baseline.
+        type: string
+        default: ""
+      install-minutes:
+        description: Time limit of the Baseline install, up to 180. Empty uses the default.
+        type: string
+        default: ""
+      typecheck-minutes:
+        description: Time limit of the Baseline typecheck, up to 180. Empty uses the default.
+        type: string
+        default: ""
+      tests-minutes:
+        description: Time limit of each Baseline test run, up to 180. Empty uses the default.
+        type: string
+        default: ""
+      sandbox-vcpus:
+        description: vCPUs of the repository sandbox, from 2 to 16
+        type: number
+        default: 4
+      sandbox-memory-gib:
+        description: Memory of the repository sandbox in GiB, from 4 to 64
+        type: number
+        default: 16
       one-at-a-time:
         description: Run one inspection at a time in the repository
         type: boolean
@@ -85,7 +113,8 @@ on:
 permissions: {}
 
 jobs:
-  # Decide from the event and the pull request's files. This job holds no secret and cannot write.
+  # Decide from the event and the pull request's files. This job holds no secret and cannot write. Read every
+  # limit input here. A value outside its range fails before the inspect job claims the Inspection mark.
   select:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -105,6 +134,14 @@ jobs:
       HEALTH_CODE_RED_CHECKS: ${{ inputs.red-checks }}
       HEALTH_CODE_LABEL: ${{ inputs.label }}
       HEALTH_CODE_WEEKLY_CAP_USD: ${{ inputs.weekly-cap-usd }}
+      HEALTH_CODE_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      HEALTH_CODE_MAX_COST_USD: ${{ inputs.max-cost-usd }}
+      HEALTH_CODE_MAX_MINUTES: ${{ inputs.max-minutes }}
+      HEALTH_CODE_INSTALL_MINUTES: ${{ inputs.install-minutes }}
+      HEALTH_CODE_TYPECHECK_MINUTES: ${{ inputs.typecheck-minutes }}
+      HEALTH_CODE_TESTS_MINUTES: ${{ inputs.tests-minutes }}
+      HEALTH_CODE_SANDBOX_VCPUS: ${{ inputs.sandbox-vcpus }}
+      HEALTH_CODE_SANDBOX_MEMORY_GIB: ${{ inputs.sandbox-memory-gib }}
     steps:
       - name: Check out this workflow's own source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,6 +188,7 @@ jobs:
       HEALTH_CODE_WEEKLY_CAP_USD: ${{ inputs.weekly-cap-usd }}
       HEALTH_CODE_AT_CAP: ${{ inputs.at-cap }}
       HEALTH_CODE_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      HEALTH_CODE_MAX_COST_USD: ${{ inputs.max-cost-usd }}
     steps:
       - name: Check out the default branch with the base commit in its history
         if: needs.select.outputs.outcome == 'inspect'
@@ -190,6 +228,12 @@ jobs:
           HEALTH_CODE_ADOPTION_MODEL: ${{ inputs.adoption-model }}
           HEALTH_CODE_INPUT_USD_PER_MILLION: ${{ inputs.input-usd-per-million }}
           HEALTH_CODE_OUTPUT_USD_PER_MILLION: ${{ inputs.output-usd-per-million }}
+          HEALTH_CODE_SANDBOX_VCPUS: ${{ inputs.sandbox-vcpus }}
+          HEALTH_CODE_SANDBOX_MEMORY_GIB: ${{ inputs.sandbox-memory-gib }}
+          HEALTH_CODE_MAX_MINUTES: ${{ inputs.max-minutes }}
+          HEALTH_CODE_INSTALL_MINUTES: ${{ inputs.install-minutes }}
+          HEALTH_CODE_TYPECHECK_MINUTES: ${{ inputs.typecheck-minutes }}
+          HEALTH_CODE_TESTS_MINUTES: ${{ inputs.tests-minutes }}
       - name: Save the Inspection Report
         id: artifact
         if: always() && needs.select.outputs.outcome == 'inspect'

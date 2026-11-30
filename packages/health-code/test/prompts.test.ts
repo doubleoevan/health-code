@@ -92,3 +92,42 @@ test("an oversized agent prompt keeps the failing file and lists the omitted sou
 	assert.match(prompt, /"omittedFiles":\["src\/file/)
 	assert.doesNotMatch(prompt, /Remaining evidence omitted/)
 })
+
+test("a file named only by the latest turn's diagnostics ranks first", async () => {
+	const files = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`src/file${i}.ts`, "`x`".repeat(2000 + i)]))
+	const prompt = await fitAgentPrompt({
+		build: (evidence) => buildPrompt("repair", evidence),
+		evidence: {
+			diagnostics: "src/file39.ts(1,1): error",
+			lastEvidence: "src/file20.ts(4,2): error TS2339",
+			files,
+			availableTests: [],
+		},
+		maxBytes: 40_000,
+	})
+
+	// keep the latest turn's file when the first diagnostics' file no longer fits
+	assert.match(prompt, /"src\/file20\.ts":"/)
+	assert.doesNotMatch(prompt, /"src\/file39\.ts":"/)
+})
+
+test("a repair prompt keeps 200,000 bytes of source evidence whole at the shipped input bound", async () => {
+	const { readModelLimits } = await import("../src/readLimitSettings.ts")
+	const { requestOverheadBytes } = await import("../src/models/modelBudget.ts")
+	const { editToolBytes } = await import("../src/patches/proposeEdits.ts")
+
+	// size the prompt from the shipped repair bound and fill one source file with 200,000 bytes
+	const { maxInputTokens } = readModelLimits({}, "repair", "claude-opus-5-5")
+	const text = Array.from({ length: 20_001 }, (_, index) => `line${String(index).padStart(5, "0")}`).join("\n")
+	assert.ok(Buffer.byteLength(text) >= 200_000)
+	const prompt = await fitAgentPrompt({
+		build: (material) => buildPrompt("repair", material),
+		maxBytes: maxInputTokens - editToolBytes - requestOverheadBytes,
+		evidence: { diagnostics: "", files: { "src/index.ts": text }, availableTests: [] },
+	})
+
+	// keep every line and omit no file
+	assert.ok(prompt.includes(JSON.stringify(text).slice(1, -1)))
+	assert.match(prompt, /"omittedFiles":\s*\[\]/)
+	assert.ok(!prompt.includes("[Remaining evidence omitted"))
+})

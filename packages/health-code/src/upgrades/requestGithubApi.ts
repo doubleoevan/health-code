@@ -1,9 +1,10 @@
 import { InspectionError } from "../contracts.ts"
+import { builtInLimits, limitSettings, mebibyte } from "../limitSettings.ts"
+import { toDurationText } from "../toLimitText.ts"
+import { RequestTimeoutError, requestWithHeaderTimeout } from "./requestWithHeaderTimeout.ts"
 import { toUtcTime } from "./toUtcTime.ts"
 
 const apiOrigin = "https://api.github.com"
-const apiVersion = "2022-11-28"
-const requestTimeoutMs = 10000
 const maxRedirects = 4
 const defaultRetryMs = 60000
 
@@ -14,13 +15,15 @@ export type GithubSession = {
 	request: typeof fetch
 	signal: AbortSignal
 
-	// the requests sent so far, the requests left and the time the rate limit resets
+	// the GitHub read limit's own timer, which tells its deadline apart from the caller's
+	githubTimeoutSignal?: AbortSignal
+
+	// the requests sent and body bytes read so far, the requests left and the time the rate limit resets
 	requestCount: number
+	bytesRead?: number
 	remainingRequestCount?: number
 	resetAt?: number
 }
-
-type ResponseErrorOptions = { session: GithubSession; response: Response; remainingRequestCount: number | undefined }
 
 /**
  * Sends one bounded request to GitHub's API and follows redirects that stay on its origin.
@@ -68,13 +71,25 @@ export function toRateLimitError(session: GithubSession, retryAt = Date.now() + 
 }
 
 /**
- * Tells a caller's cancellation apart from a passed deadline.
+ * Tells a caller's cancellation apart from a passed deadline, and names how much a slow read received and the GitHub
+ * read limit when its own timer ended the read.
  */
-export function toAbortError(signal: AbortSignal): InspectionError {
+export function toAbortError({
+	signal,
+	bytesRead = 0,
+	githubTimeoutSignal,
+}: Pick<GithubSession, "signal" | "bytesRead" | "githubTimeoutSignal">): InspectionError {
 	const isDeadline = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError"
-	return isDeadline
-		? new InspectionError("deadline", "Reading the repository from GitHub took too long. Try again.")
-		: toCancelledError()
+	const received = `${(bytesRead / mebibyte).toFixed(1)} MiB`
+	if (!isDeadline) {
+		return toCancelledError()
+	}
+	return githubTimeoutSignal?.aborted && signal.reason === githubTimeoutSignal.reason
+		? new InspectionError(
+				"deadline",
+				`Reading the repository from GitHub reached the ${limitSettings.github.option} limit after ${received}.`,
+			)
+		: new InspectionError("deadline", `Reading the repository from GitHub took too long after ${received}.`)
 }
 
 /**
@@ -86,6 +101,44 @@ export function throwIfCancelled(signal: AbortSignal | undefined): void {
 	}
 }
 
+/**
+ * Builds the headers of a request to GitHub's API: the media type, the API version, the client name and the token.
+ */
+export function toGithubHeaders({
+	token,
+	accept = "application/vnd.github+json",
+}: {
+	token?: string
+	accept?: string
+} = {}): Record<string, string> {
+	return {
+		accept,
+		"x-github-api-version": "2022-11-28",
+		"user-agent": "health-code",
+		...(token && { authorization: `Bearer ${token}` }),
+	}
+}
+
+/**
+ * Reads whether GitHub limited a response, with the time the limit lifts when GitHub names one: the wait in seconds
+ * it asks for or the reset it reports.
+ */
+export function readGithubRateLimit(response: Response): { retryAt?: number } | undefined {
+	// detect a rate limit by no requests left or a wait in seconds
+	const retryAfter = readHeaderNumber(response, "retry-after")
+	const hasLimitHeader = readHeaderNumber(response, "x-ratelimit-remaining") === 0 || retryAfter !== undefined
+	if (response.status !== 429 && !(response.status === 403 && hasLimitHeader)) {
+		return undefined
+	}
+
+	// take the wait GitHub asks for over the reset it reports
+	const resetSeconds = readHeaderNumber(response, "x-ratelimit-reset")
+	if (retryAfter !== undefined && retryAfter >= 0) {
+		return { retryAt: Date.now() + retryAfter * 1000 }
+	}
+	return resetSeconds === undefined ? {} : { retryAt: resetSeconds * 1000 }
+}
+
 function toCancelledError(): InspectionError {
 	return new InspectionError("cancelled", "The request was stopped.")
 }
@@ -94,33 +147,35 @@ async function sendRequest(
 	session: GithubSession,
 	{ url, accept }: { url: string; accept: string },
 ): Promise<Response> {
-	// send the token to the api origin only
-	const headers: Record<string, string> = { accept, "x-github-api-version": apiVersion, "user-agent": "health-code" }
-	if (session.githubToken) {
-		headers.authorization = `Bearer ${session.githubToken}`
-	}
-	const timeout = AbortSignal.timeout(requestTimeoutMs)
+	// send the token to the api origin only, and give GitHub a fixed wait for its headers however long the body takes
 	session.requestCount++
 	try {
-		return await session.request(url, {
-			headers,
-			redirect: "manual",
-			signal: AbortSignal.any([session.signal, timeout]),
+		return await requestWithHeaderTimeout({
+			request: session.request,
+			url,
+			init: { headers: toGithubHeaders({ token: session.githubToken, accept }), redirect: "manual" },
+			headerTimeoutMs: builtInLimits.githubRequestMs,
+			signal: session.signal,
 		})
-	} catch {
-		// keep a cancellation or a passed deadline apart from an unreachable api
+	} catch (error) {
+		// keep a cancellation, a passed deadline and missing headers apart from an unreachable api
 		if (session.signal.aborted) {
-			throw toAbortError(session.signal)
+			throw toAbortError(session)
 		}
-		throw new InspectionError("github-unavailable", "GitHub did not answer. Try again in a minute.")
+
+		// say whether the headers timed out or the request failed
+		const reason =
+			error instanceof RequestTimeoutError
+				? `sent no response within ${toDurationText(builtInLimits.githubRequestMs)}`
+				: "did not answer"
+		throw new InspectionError("github-unavailable", `GitHub ${reason}. Try again in a minute.`)
 	}
 }
 
 async function checkResponse(session: GithubSession, response: Response): Promise<Response> {
 	// remember the rate limit that the last response reported
-	const remainingRequestCount = readHeaderNumber(response, "x-ratelimit-remaining")
 	const resetSeconds = readHeaderNumber(response, "x-ratelimit-reset")
-	session.remainingRequestCount = remainingRequestCount ?? session.remainingRequestCount
+	session.remainingRequestCount = readHeaderNumber(response, "x-ratelimit-remaining") ?? session.remainingRequestCount
 	session.resetAt = resetSeconds === undefined ? session.resetAt : resetSeconds * 1000
 
 	// let the caller interpret a found, a missing and an invalid object
@@ -128,7 +183,7 @@ async function checkResponse(session: GithubSession, response: Response): Promis
 		return response
 	}
 	await response.body?.cancel()
-	throw toResponseError({ session, response, remainingRequestCount })
+	throw toResponseError(session, response)
 }
 
 function readHeaderNumber(response: Response, name: string): number | undefined {
@@ -136,7 +191,7 @@ function readHeaderNumber(response: Response, name: string): number | undefined 
 	return header !== null && Number.isFinite(Number(header)) ? Number(header) : undefined
 }
 
-function toResponseError({ session, response, remainingRequestCount }: ResponseErrorOptions): InspectionError {
+function toResponseError(session: GithubSession, response: Response): InspectionError {
 	if (response.status === 401) {
 		return new InspectionError(
 			"github-token-rejected",
@@ -144,12 +199,10 @@ function toResponseError({ session, response, remainingRequestCount }: ResponseE
 		)
 	}
 
-	// detect a rate limit by no requests left or a wait in seconds
-	const retryAfter = readHeaderNumber(response, "retry-after")
-	const hasLimitHeader = remainingRequestCount === 0 || retryAfter !== undefined
-	const isLimited = response.status === 429 || (response.status === 403 && hasLimitHeader)
-	if (isLimited) {
-		return toRateLimitError(session, retryAfter === undefined ? session.resetAt : Date.now() + retryAfter * 1000)
+	// name the time a rate limit lifts, or the last reset GitHub reported
+	const rateLimit = readGithubRateLimit(response)
+	if (rateLimit) {
+		return toRateLimitError(session, rateLimit.retryAt ?? session.resetAt)
 	}
 
 	// report a blocked repository apart from a failing api

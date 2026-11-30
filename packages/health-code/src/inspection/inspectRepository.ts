@@ -1,6 +1,7 @@
 import type { InspectionOptionsV2, InspectionReportV2, PreviousInspectionOptions } from "../agentContracts.ts"
+import { bounded } from "../boundOperation.ts"
 import { retainMeasuredStages } from "../checks/preservePartialReport.ts"
-import { bounded, InspectionContext } from "../collectEvents.ts"
+import { InspectionContext } from "../collectEvents.ts"
 import {
 	InspectionError,
 	type InspectionOptions,
@@ -9,6 +10,7 @@ import {
 	SandboxUnavailableError,
 	type WithSandboxProvider,
 } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import type { ModelRequestSandboxInspectionReport, ModelRequestSandboxOptions } from "../models/modelRequestSandbox.ts"
 import { redactSecretsIn } from "../redactSecrets.ts"
 import { isApplicationVariable } from "../sandbox/buildGuestArguments.ts"
@@ -45,11 +47,10 @@ export async function inspectRepository(
 		throw new InspectionError("invalid-revision", "Expected a full commit SHA")
 	}
 	requireApplicationVariables(options.applicationEnvironment)
-	const context = new InspectionContext(
-		options,
-		engine && ((event) => engine.forward(event)),
-		Boolean(engine?.modelRequestSandbox),
-	)
+	const context = new InspectionContext(options, engine && ((event) => engine.forward(event)), {
+		hasCleanupReserve: Boolean(engine?.modelRequestSandbox),
+		hasModels: Boolean(engine),
+	})
 	if (engine) {
 		engine.ledger.end = context.end - context.cleanupMs
 	}
@@ -63,7 +64,7 @@ export async function inspectRepository(
 		// announce the inspection before contacting the provider
 		await context.emit({ type: "inspection.started", repositoryUrl })
 		await context.step("setup", "Check sandbox availability", (config) =>
-			provider.checkAvailability({ ...config, timeoutMs: Math.min(10000, config.timeoutMs) }),
+			provider.checkAvailability({ ...config, timeoutMs: Math.min(builtInLimits.controlCallMs, config.timeoutMs) }),
 		)
 		inspectionReport = await inspectWithRecovery({ runtime, context, engine, revision: input.revision })
 	} catch (error) {
@@ -305,7 +306,7 @@ function toCheckOptions(
 				upgrade: input.upgrade,
 				applicationEnvironment: input.applicationEnvironment,
 				includeTestInventory: true,
-				limits: engine.limits,
+				limits: { ...engine.limits, maxDurationMs: engine.options.limits?.maxDurationMs },
 			}
 		: (input as InspectionOptions & WithSandboxProvider)
 }

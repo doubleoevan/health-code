@@ -1,12 +1,12 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { InspectionError, type ModelRequestSandboxInspectionReport } from "health-code"
+import { InspectionError, type ModelRequestSandboxInspectionReport, toInspectionTimeInJob } from "health-code"
 import { z } from "zod"
-import { checkRepository } from "../checkRepository.ts"
-import { openPullRequest } from "../openPullRequest.ts"
+import { checkRepository, inspectionReportFilename } from "../checkRepository.ts"
+import { isBranchName, openPullRequest } from "../openPullRequest.ts"
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { UserError } from "../userError.ts"
-import { createGithubClient } from "./githubClient.ts"
+import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
 import { claimMark, readMark, readWeekSpend, writeMark } from "./inspectionMarks.ts"
 import {
 	type InspectDecision,
@@ -15,15 +15,21 @@ import {
 	readPullRequestSettings,
 } from "./pullRequestSettings.ts"
 import { setStatus, toOutputFolder, toRunUrl } from "./pullRequestWrites.ts"
+import { limitReachedSchema } from "./toPullRequestComment.ts"
 
 // the file that records how far the inspect step got
 export const stateFilename = "dependency-pull-request.json"
 
-// how far an inspection got: stopped before a claim, started, finished or failed
+// how far an inspection got: stopped before a claim, started, finished or failed, its cost limit, the base branch and
+// branch of its repair and the job's limit that stopped it
 export const inspectStateSchema = z.object({
 	phase: z.enum(["blocked", "capped", "lost", "started", "inspected", "failed"]),
 	startedAt: z.string().optional(),
+	costLimitUsd: z.number().nonnegative().optional().catch(undefined),
+	baseBranch: z.string().refine(isBranchName).optional().catch(undefined),
+	repairBranch: z.string().refine(isBranchName).optional().catch(undefined),
 	rejection: z.string().max(600).optional(),
+	limitReached: limitReachedSchema.optional().catch(undefined),
 })
 export type InspectState = z.infer<typeof inspectStateSchema>
 
@@ -34,13 +40,10 @@ type InspectOptions = {
 
 	// the check to run, how a tested patch becomes a pull request, how progress is printed and the time
 	check?: typeof checkRepository
-	openPatchPullRequest?: typeof openPullRequest
+	openRepairPullRequest?: typeof openPullRequest
 	log?: (line: string) => void
 	now?: number
 }
-
-// the minutes the job keeps for the report step after the inspection stops
-const reportMinutes = 10
 
 /**
  * Claims the mark, sets the pending status and runs the check for the upgrade the select step chose.
@@ -50,7 +53,7 @@ export async function inspectPullRequest({
 	signal,
 	request,
 	check = checkRepository,
-	openPatchPullRequest = openPullRequest,
+	openRepairPullRequest = openPullRequest,
 	log = console.log,
 	now = Date.now(),
 }: InspectOptions): Promise<{ isComplete: boolean }> {
@@ -76,10 +79,11 @@ export async function inspectPullRequest({
 	const token = readGithubToken(environment)
 	const client = createGithubClient({ repository: environment.GITHUB_REPOSITORY ?? "", token, request, signal })
 
-	// check the week's cap again. another inspection may have ended after the select step
-	if ((await readWeekSpend(client, now)) >= settings.weeklyCapUsd) {
+	// check the weekly cost cap again. another inspection may have ended after the select step
+	const weekSpendUsd = await readWeekSpend(client, now)
+	if (weekSpendUsd >= settings.weeklyCostCapUsd) {
 		await writeState({ phase: "capped" })
-		log("The week's spending cap is reached. No inspection started.")
+		log("The weekly cost cap is reached. No inspection started.")
 		return { isComplete: true }
 	}
 
@@ -92,7 +96,7 @@ export async function inspectPullRequest({
 		await writeMark(client, { mark, baseCommit })
 	}
 
-	// take over an unfinished mark this same workflow run left, so a re-run can end what it started
+	// take over an unfinished mark this same workflow run left, so a rerun can end what it started
 	const isClaimed = startPath === "asked" || (await claimMark(client, { mark, baseCommit }))
 	const heldMark = isClaimed ? undefined : await readMark(client, mark)
 	const isOwnRerun = Boolean(runId) && heldMark?.runId === runId && !heldMark?.status
@@ -104,35 +108,47 @@ export async function inspectPullRequest({
 		return { isComplete: true }
 	}
 
+	// give the check the smaller of its cost limit and what the week has left in whole cents, and record it
+	const costLimitUsd = Math.max(
+		0,
+		Math.floor(Math.min(settings.maxCostUsd, settings.weeklyCostCapUsd - weekSpendUsd) * 100) / 100,
+	)
+	const writeInspectState = (state: InspectState): Promise<void> => writeState({ ...state, costLimitUsd })
+
 	// report the start on the pull request's head before any sandbox exists
-	await writeState({ phase: "started", startedAt })
+	await writeInspectState({ phase: "started", startedAt })
 	const pendingStatus = { state: "pending" as const, description: "The health inspector is trying this upgrade" }
 	await setStatus(client, { commit: headCommit, status: pendingStatus, targetUrl: toRunUrl(environment) })
-	const checkOptions = { check, openPatchPullRequest, environment, signal, request, log }
-	return runCheck({ decision, settings, output, startedAt, writeState, ...checkOptions })
+	const checkOptions = { check, openRepairPullRequest, environment, signal, request, log }
+	const runOptions = { decision, settings, costLimitUsd, output, startedAt, writeState: writeInspectState, client }
+	return runCheck({ ...runOptions, ...checkOptions })
 }
 
 type RunCheckOptions = Required<
-	Pick<InspectOptions, "environment" | "signal" | "check" | "openPatchPullRequest" | "log">
+	Pick<InspectOptions, "environment" | "signal" | "check" | "openRepairPullRequest" | "log">
 > & {
 	decision: InspectDecision
 	settings: PullRequestSettings
+	costLimitUsd: number
 	output: string
 	startedAt: string
 
 	// how the outcome is saved and how GitHub and the registry are reached
 	writeState: (state: InspectState) => Promise<void>
+	client: GithubClient
 	request?: typeof fetch
 }
 
 async function runCheck({
 	decision,
 	settings,
+	costLimitUsd,
 	output,
 	startedAt,
 	writeState,
+	client,
 	check,
-	openPatchPullRequest,
+	openRepairPullRequest,
 	environment,
 	signal,
 	request,
@@ -145,27 +161,53 @@ async function runCheck({
 	const target = ["--dependency", upgrade.dependency, "--to", upgrade.to, "--revision", baseCommit]
 	const flags = ["--output", output, ...(isUpgradeOnly ? ["--upgrade-only"] : [])]
 
-	// stop the inspection before the job's own limit
+	// stop the inspection before the job's own limit, and pass the job's time limit to the check
 	const { timeoutMinutes } = settings
-	const limitMinutes = timeoutMinutes > 2 * reportMinutes ? timeoutMinutes - reportMinutes : timeoutMinutes / 2
-	const limitMs = Math.min(Math.floor(limitMinutes * 60_000), 2 ** 31 - 1)
+	const limitMs = Math.min(toInspectionTimeInJob(timeoutMinutes * 60_000), 2 ** 31 - 1)
+	const timeLimit = AbortSignal.timeout(limitMs)
+	const checkStartedAt = Date.now()
 	try {
-		const timeLimit = AbortSignal.timeout(limitMs)
 		const { isComplete } = await check([repositoryUrl, ...target, ...flags], {
-			environment,
+			environment: {
+				...environment,
+				HEALTH_CODE_TIMEOUT_MINUTES: String(timeoutMinutes),
+				HEALTH_CODE_MAX_COST_USD: costLimitUsd.toFixed(2),
+			},
 			signal: AbortSignal.any([signal, timeLimit]),
 			request,
 			log,
 		})
 		await writeState({ phase: "inspected", startedAt })
-		await openRepairPullRequests({ output, openPatchPullRequest, log })
+
+		// record the base branch the repair targets and the branch that holds it
+		await openRepairPullRequests({
+			output,
+			openRepairPullRequest,
+			readBaseBranch: () => readBaseBranch(client, decision.pullRequest),
+			recordRepair: (repair) => writeState({ phase: "inspected", startedAt, ...repair }),
+			log,
+		})
 		return { isComplete }
 	} catch (error) {
 		// keep the library's sentence for a version it rejected before any sandbox
 		const isRejected = error instanceof InspectionError && error.code === "invalid-upgrade"
+		const rejection = isRejected ? error.message.slice(0, 600) : undefined
+
+		// name the job's time limit when it stopped the check
+		const isJobTimeLimitReached = timeLimit.aborted && !signal.aborted
+		const limitReached = isJobTimeLimitReached
+			? { limit: "jobTime" as const, valueMs: timeoutMinutes * 60_000, ranMs: Date.now() - checkStartedAt }
+			: undefined
+
+		// record the failure unless the inspection already finished
 		const state = await readFile(join(output, stateFilename), "utf8").catch(() => "")
 		if (!state.includes('"inspected"')) {
-			await writeState({ phase: "failed", startedAt, ...(isRejected && { rejection: error.message.slice(0, 600) }) })
+			await writeState({
+				phase: "failed",
+				startedAt,
+				...(rejection && { rejection }),
+				...(limitReached && { limitReached }),
+			})
 		}
 		throw error
 	}
@@ -175,22 +217,45 @@ async function runCheck({
 // would only repeat the pull request it came from
 async function openRepairPullRequests({
 	output,
-	openPatchPullRequest,
+	openRepairPullRequest,
+	readBaseBranch,
+	recordRepair,
 	log,
 }: {
 	output: string
-	openPatchPullRequest: typeof openPullRequest
+	openRepairPullRequest: typeof openPullRequest
+	readBaseBranch: () => Promise<string>
+	recordRepair: (repair: Pick<InspectState, "baseBranch" | "repairBranch">) => Promise<void>
 	log: (line: string) => void
 }): Promise<void> {
 	// read the report the check just wrote
-	const text = await readFile(join(output, "inspection-report.json"), "utf8").catch(() => undefined)
+	const text = await readFile(join(output, inspectionReportFilename), "utf8").catch(() => undefined)
 	const report = text ? (JSON.parse(text) as ModelRequestSandboxInspectionReport) : undefined
 
-	// open one pull request for each upgrade whose patch holds a repair
-	for (const upgrade of report?.upgrades ?? []) {
-		if (upgrade.patches.length && upgrade.verdict !== "Passes as is") {
-			const branch = await openPatchPullRequest({ upgrade, output, packageManager: report?.packageManager })
-			log(`Pull request ready from ${branch}`)
-		}
+	// open one pull request for each upgrade whose patch holds a repair, against the dependency pull request's base branch
+	const repairs = (report?.upgrades ?? []).filter(
+		(upgrade) => upgrade.patches.length && upgrade.verdict !== "Passes as is",
+	)
+	if (!repairs.length) {
+		return
 	}
+	const baseBranch = await readBaseBranch()
+	await recordRepair({ baseBranch })
+
+	// record the branch each repair was pushed to, which can be an earlier release's branch name
+	for (const upgrade of repairs) {
+		const branch = await openRepairPullRequest({ upgrade, output, packageManager: report?.packageManager, baseBranch })
+		await recordRepair({ baseBranch, repairBranch: branch })
+		log(`Pull request ready from ${branch}`)
+	}
+}
+
+// read the branch the dependency pull request merges into, and reject a name outside git's rules
+async function readBaseBranch(client: GithubClient, pullRequest: number): Promise<string> {
+	const answer = await client.get(`/pulls/${pullRequest}`)
+	const baseBranch = readProperty(answer.body, "base", "ref")
+	if (answer.status !== 200 || typeof baseBranch !== "string" || !isBranchName(baseBranch)) {
+		throw new UserError(`GitHub gave no base branch for pull request #${pullRequest} that Health Code can target.`)
+	}
+	return baseBranch
 }

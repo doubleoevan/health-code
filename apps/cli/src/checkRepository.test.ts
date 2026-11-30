@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import { createFakeSandboxProvider } from "health-code"
+import { createFakeSandboxProvider, InspectionError } from "health-code"
 import { checkRepository, readCheckArguments } from "./checkRepository.ts"
 import { modelSettings } from "./fixtures/inspectionSettings.ts"
 import { modelRequestSandboxFixture } from "./fixtures/modelRequestSandboxInspection.ts"
@@ -74,7 +75,7 @@ test("check writes the report and its verified patch", async () => {
 			["git switch", "git am", "git push", "git checkout", "gh api", "gh pr"],
 		)
 		assert.ok(commands[1]?.endsWith(join(output, patch)))
-		assert.ok(commands[4]?.includes(`state=open&head={owner}:${branch}`))
+		assert.ok(commands[4]?.includes(`state=open&head={owner}:${encodeURIComponent(branch ?? "")}`))
 		assert.ok(commands[5]?.includes(`--head ${branch}`) && commands[5].includes("Verdict: "))
 
 		// update the pull request a second run finds open
@@ -140,7 +141,7 @@ test("check writes the report and its verified patch", async () => {
 				return ""
 			},
 		})
-		await assert.rejects(failing, /patch does not apply/)
+		await assert.rejects(failing, /The tested patch no longer applies to the default branch\. It was tested on /)
 		assert.deepEqual(failures.slice(2), ["am --abort", "checkout -"])
 	} finally {
 		restore()
@@ -245,4 +246,109 @@ test("the GitHub token comes from the Actions variable and otherwise from the Gi
 	assert.equal(readGithubToken({ GH_TOKEN: "cli" }), "cli")
 	assert.equal(readGithubToken({ GITHUB_TOKEN: "${GITHUB_TOKEN}", GH_TOKEN: "cli" }), "cli")
 	assert.equal(readGithubToken({}), undefined)
+})
+
+test("a check stopped after a settled model call leaves what it spent on disk", async () => {
+	const { provider, restore } = await modelRequestSandboxFixture({
+		makeProvider: createFakeSandboxProvider,
+		githubToken: "github-token",
+		selectedUpgrade: { to: "1.3.0" },
+	})
+	const publicProject = await createPublicProject()
+	const output = await mkdtemp(join(tmpdir(), "health-code-check-"))
+	const spendFile = join(output, "inspection-spend.json")
+	try {
+		// stop the check at the first step that starts once a model call has settled
+		const controller = new AbortController()
+		let isWrittenBeforeStop = false
+		const failure = await checkRepository([repositoryUrl, "--output", output], {
+			environment: { ...modelSettings, RUNTA_TOKEN: "runta-token", GITHUB_TOKEN: "github-token" },
+			signal: controller.signal,
+			sandboxProvider: provider,
+			request: publicProject.request,
+			log: (line) => {
+				if (line.startsWith("Starting") && hasModelSpend(spendFile) && !controller.signal.aborted) {
+					isWrittenBeforeStop = true
+					controller.abort()
+				}
+			},
+		}).catch((error: unknown) => error)
+
+		// check that the Inspection stopped after the spend file held settled model usage
+		assert.ok(failure instanceof InspectionError, String(failure))
+		assert.equal(isWrittenBeforeStop, true)
+
+		// read the spend file the stopped Inspection left
+		const spend = JSON.parse(await readFile(spendFile, "utf8"))
+		assert.ok(spend.runtimes.some((runtime: { resource: string }) => runtime.resource === "repository"))
+		assert.ok(spend.modelCostUsd > 0, String(spend.modelCostUsd))
+	} finally {
+		restore()
+		await rm(output, { recursive: true, force: true })
+	}
+})
+
+// tell whether the spend file holds settled model usage
+function hasModelSpend(spendFile: string): boolean {
+	return existsSync(spendFile) && JSON.parse(readFileSync(spendFile, "utf8")).modelCostUsd > 0
+}
+
+test("a check records its spend as soon as the repository runtime exists, before any model call", async () => {
+	const { provider, restore } = await modelRequestSandboxFixture({
+		makeProvider: createFakeSandboxProvider,
+		githubToken: "github-token",
+		selectedUpgrade: { to: "1.3.0" },
+	})
+	const publicProject = await createPublicProject()
+	const output = await mkdtemp(join(tmpdir(), "health-code-check-"))
+	const spendFile = join(output, "inspection-spend.json")
+
+	// read the spend file at the first command the repository runtime runs
+	let firstSpend: { modelCostUsd: number; runtimes: { resource: string; deleted: boolean }[] } | undefined
+	const executeCommand = provider.executeCommand.bind(provider)
+	provider.executeCommand = async (sandbox, command) => {
+		firstSpend ??= JSON.parse(await readFile(spendFile, "utf8").catch(() => "null")) ?? undefined
+		return executeCommand(sandbox, command)
+	}
+	try {
+		await checkRepository([repositoryUrl, "--output", output], {
+			environment: { ...modelSettings, RUNTA_TOKEN: "runta-token", GITHUB_TOKEN: "github-token" },
+			signal: new AbortController().signal,
+			sandboxProvider: provider,
+			request: publicProject.request,
+			log: () => undefined,
+		})
+
+		// a kill at the first command counts the runtime's time, and no model usage yet
+		assert.equal(firstSpend?.modelCostUsd, 0)
+		assert.deepEqual(
+			firstSpend?.runtimes.map(({ resource, deleted }) => [resource, deleted]),
+			[["repository", false]],
+		)
+	} finally {
+		restore()
+		await rm(output, { recursive: true, force: true })
+	}
+})
+
+test("a check that fails before any runtime exists leaves a spend file that counts nothing", async () => {
+	const output = await mkdtemp(join(tmpdir(), "health-code-check-"))
+	const spendFile = join(output, "inspection-spend.json")
+	try {
+		// leave an earlier check's spend, then fail at the first GitHub read
+		await writeFile(spendFile, JSON.stringify({ modelCostUsd: 9, runtimes: [] }))
+		const failure = await checkRepository([repositoryUrl, "--output", output], {
+			environment: { ...modelSettings, RUNTA_TOKEN: "runta-token", GITHUB_TOKEN: "github-token" },
+			signal: new AbortController().signal,
+			request: async () => new Response("unavailable", { status: 503 }),
+			log: () => undefined,
+		}).catch((error: unknown) => error)
+		assert.ok(failure instanceof Error)
+
+		// charge the week nothing for a check that never reached Runta
+		const spend = JSON.parse(await readFile(spendFile, "utf8"))
+		assert.deepEqual([spend.modelCostUsd, spend.modelReservedUsd, spend.runtimes], [0, 0, []])
+	} finally {
+		await rm(output, { recursive: true, force: true })
+	}
 })

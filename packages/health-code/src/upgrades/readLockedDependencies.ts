@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto"
 import { matchesGlob } from "node:path"
 import { valid, validRange } from "semver"
 import type { PackageManager, Project } from "../contracts.ts"
 import { parseYaml } from "../parseYaml.ts"
 import { readOwnProperty } from "../readOwnProperty.ts"
 import { isBoundedGlobList } from "./isBoundedGlob.ts"
-import { readVersionLookup } from "./readVersionLookup.ts"
+import { type LockedEntry, readVersionLookup } from "./readVersionLookup.ts"
 import { type DeclaredPackageManager, toDeclaredPackageManager } from "./toDeclaredPackageManager.ts"
 
 export type Manifest = {
@@ -12,7 +13,7 @@ export type Manifest = {
 	overrides?: Record<string, string | Record<string, unknown>>
 	packageManager?: string
 	workspaces?: string[] | { packages: string[] }
-	scripts?: { test?: string }
+	scripts?: { test?: string; pretest?: string; posttest?: string }
 
 	// list editable dependency sections in the manifest
 	dependencies?: Record<string, string>
@@ -35,6 +36,9 @@ export type LockedDependencies = {
 	manager: PackageManager
 	sources: Project["sources"]
 	skipped: string[]
+
+	// a digest of each skipped occurrence's address and lockfile entry by workspace and name
+	skippedEntries: Record<string, string>
 	declaredPackageManager?: DeclaredPackageManager
 }
 
@@ -50,24 +54,25 @@ export type LockedDependenciesOptions = {
 // a project that cannot be detected. the message holds no repository text
 export class ProjectDetectionError extends Error {}
 
+// the declared dependencies one project can hold, and the longest name npm accepts
+const maxDeclaredDependencies = 10000
+const maxNameLength = 214
+
 // the reasons a project cannot be detected
 export const detectionReasons = {
 	manifest: "Unsupported or missing package manifest",
 	lockfile: "Unsupported or ambiguous root lockfile",
 	workspaces: "Unsupported workspace declaration",
+	declaredDependencies: `More than ${maxDeclaredDependencies} declared dependencies`,
 }
 
 // the directories and private environment files a project reader skips, and the most files it lists
 const ignoredDirectories = new Set([".git", "node_modules", ".health-code", ".yarn", ".pnpm-store"])
-export const maxProjectFiles = 50000
+export const maxProjectFiles = 100_000
 
 // the most time an untrusted declaration can spend matching directories, and the matches between clock checks
 const maxMatchMs = 10000
 const matchesPerClockCheck = 1000
-
-// the declared dependencies one project can hold, and the longest name npm accepts
-const maxDeclaredDependencies = 10000
-const maxNameLength = 214
 
 /**
  * Reads the package manager, the locked version of each direct dependency per workspace and the skipped dependencies.
@@ -87,7 +92,10 @@ export function readLockedDependencies({
 	// group resolved dependency versions by workspace
 	const sources: Project["sources"] = Object.create(null)
 	const skipped = new Set<string>()
+	const skippedEntries: Record<string, string> = Object.create(null)
 	const unsupported = new Set<string>()
+
+	// read every workspace manifest beside the root one
 	const manifests = new Map([[".", rootManifest]])
 	for (const directory of workspaceDirectories) {
 		manifests.set(directory, parseManifest(files.get(`${directory}/package.json`)))
@@ -96,14 +104,17 @@ export function readLockedDependencies({
 		// skip a name no registry package can have, without repeating its text
 		if (name.length > maxNameLength) {
 			skipped.add(`${directory} ${name.slice(0, 32)}…: unsupported or unresolved source`)
+			skippedEntries[`${directory} ${name}`] = toEntryDigest([range])
 			continue
 		}
 
 		// mark incomplete or non-registry resolutions as unsupported
-		const lockedVersion = typeof range === "string" ? readLockedVersion(directory, name, range) : undefined
+		const locked = typeof range === "string" ? readLockedVersion(directory, name, range) : undefined
+		const lockedVersion = locked?.version
 		if (typeof lockedVersion !== "string" || !valid(lockedVersion) || !isRegistrySource(range)) {
 			unsupported.add(name)
 			skipped.add(`${directory} ${name}: unsupported or unresolved source`)
+			skippedEntries[`${directory} ${name}`] = toSkippedEntry(range, locked)
 			continue
 		}
 
@@ -112,8 +123,11 @@ export function readLockedDependencies({
 		;(sources[name] as Record<string, string>)[directory] = lockedVersion
 	}
 
-	// exclude dependencies with any unsupported workspace occurrence
+	// exclude dependencies with any unsupported workspace occurrence, keeping a digest of each registry occurrence
 	for (const name of unsupported) {
+		for (const [directory, version] of Object.entries(sources[name] ?? {})) {
+			skippedEntries[`${directory} ${name}`] = toEntryDigest([version])
+		}
 		delete sources[name]
 	}
 	const declaredPackageManager = toDeclaredPackageManager({
@@ -121,7 +135,23 @@ export function readLockedDependencies({
 		manifest: rootManifest,
 		bunVersionFile: files.get(".bun-version"),
 	})
-	return { manager, sources, skipped: [...skipped].sort(), ...(declaredPackageManager && { declaredPackageManager }) }
+	return {
+		manager,
+		sources,
+		skipped: [...skipped].sort(),
+		skippedEntries,
+		...(declaredPackageManager && { declaredPackageManager }),
+	}
+}
+
+// digest a skipped occurrence's address and what the lockfile holds for it. an address with no entry digests alone
+function toSkippedEntry(range: unknown, locked: LockedEntry | undefined): string {
+	return toEntryDigest([range, locked?.entry])
+}
+
+// digest a skipped occurrence so two commits compare without carrying repository text
+function toEntryDigest(parts: unknown[]): string {
+	return createHash("sha256").update(JSON.stringify(parts)).digest("hex")
 }
 
 /**
@@ -254,7 +284,7 @@ function toDeclarations(manifests: Map<string, Manifest>): [directory: string, n
 
 		// reject the project once the count passes the bound, before reading more manifests
 		if (declarations.length > maxDeclaredDependencies) {
-			throw new ProjectDetectionError(`More than ${maxDeclaredDependencies} declared dependencies`)
+			throw new ProjectDetectionError(detectionReasons.declaredDependencies)
 		}
 	}
 	return declarations

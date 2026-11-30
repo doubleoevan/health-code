@@ -30,6 +30,10 @@ for (const failure of ["interrupted attachment", "failed restoration", "unavaila
 					}
 				},
 			},
+			// read the policy back as the provider does
+			async refreshInfo(): Promise<{ egressPolicy: { mode: string; allowedHosts: string[]; deniedHosts: string[] } }> {
+				return { egressPolicy: await runtime.egress.get() }
+			},
 			async exec(argv: string[], options: { stdin?: string }): Promise<Record<string, unknown>> {
 				// distinguish generation requests from credential probes
 				const input = options.stdin ? JSON.parse(options.stdin) : undefined

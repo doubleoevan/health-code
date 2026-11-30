@@ -12,7 +12,7 @@ import { fixtureCommit, fixtureUrl } from "./providerContract.ts"
 import { base, command, provider, report, scripts } from "./replayProjectChecks.ts"
 
 test("registry lookup has its own timeout and preserves that failure in the report", async () => {
-	const entries = scripts([], [], []).slice(0, 6)
+	const entries = scripts().slice(0, 6)
 	entries[1] = { argv: [...base, "registry", "widget"], result: { exitCode: 124, timedOut: true } }
 	const sandboxProvider = provider(entries)
 	const execute = sandboxProvider.executeCommand.bind(sandboxProvider)
@@ -42,7 +42,7 @@ test("registry lookup has its own timeout and preserves that failure in the repo
 test("the interrupted upgrade uses its own install duration", async () => {
 	const inspection = await inspectRepository({
 		repositoryUrl: fixtureUrl,
-		sandboxProvider: provider(scripts([], [], [])),
+		sandboxProvider: provider(scripts()),
 		limits: { maxUpgrades: 1 },
 	})
 	const upgrade = inspection.upgrades[0]!
@@ -74,7 +74,7 @@ test("the interrupted upgrade uses its own install duration", async () => {
 })
 
 test("partial registry failures preserve upgrades from successful lookups", async () => {
-	const entries = scripts([], [], [])
+	const entries = scripts()
 	const detect = entries[0]
 	assert.ok(detect?.result.stdout)
 	const project = JSON.parse(detect.result.stdout)
@@ -123,8 +123,8 @@ function retryFixture(first: FixtureCommand[], replacement: FixtureCommand[]): S
 
 test("losing a sandbox preserves the baseline and names the skipped upgrades", async () => {
 	const sandbox = retryFixture(
-		scripts([], [], []),
-		scripts([], [], []).filter((item) => item.argv[2] !== "registry"),
+		scripts(),
+		scripts().filter((item) => item.argv[2] !== "registry"),
 	)
 	const run = sandbox.executeCommand.bind(sandbox)
 
@@ -151,8 +151,8 @@ test("losing a sandbox preserves the baseline and names the skipped upgrades", a
 
 test("losing a sandbox on the second upgrade retains the first verdict", async () => {
 	const sandbox = retryFixture(
-		scripts([], [], []),
-		scripts([], [], []).filter((item) => item.argv[2] !== "registry"),
+		scripts(),
+		scripts().filter((item) => item.argv[2] !== "registry"),
 	)
 	const run = sandbox.executeCommand.bind(sandbox)
 
@@ -174,8 +174,8 @@ test("losing a sandbox on the second upgrade retains the first verdict", async (
 
 test("a replacement that stops during baseline checks preserves the original completed baseline", async () => {
 	const sandbox = retryFixture(
-		scripts([], [], []),
-		scripts([], [], []).filter((entry) => entry.argv[2] !== "registry"),
+		scripts(),
+		scripts().filter((entry) => entry.argv[2] !== "registry"),
 	)
 	const execute = sandbox.executeCommand.bind(sandbox)
 	let retrying = false
@@ -198,7 +198,7 @@ test("a replacement that stops during baseline checks preserves the original com
 test("a confirmed replacement install failure survives a partial first attempt with more measured checks", async () => {
 	const original = await inspectRepository({
 		repositoryUrl: fixtureUrl,
-		sandboxProvider: provider(scripts([], [], [])),
+		sandboxProvider: provider(scripts()),
 		limits: { maxUpgrades: 1 },
 	})
 	const retry = structuredClone(original)
@@ -219,7 +219,7 @@ test("a confirmed replacement install failure survives a partial first attempt w
 test("a retry restores an earlier measured comparison when its own checks are interrupted", async () => {
 	const original = await inspectRepository({
 		repositoryUrl: fixtureUrl,
-		sandboxProvider: provider(scripts([], [], [])),
+		sandboxProvider: provider(scripts()),
 		limits: { maxUpgrades: 1 },
 	})
 	const retry = structuredClone(original)
@@ -235,7 +235,7 @@ test("a retry restores an earlier measured comparison when its own checks are in
 })
 
 test("a broken original typecheck still permits the upgrade install and independent tests", async () => {
-	const commands = scripts([], [], [])
+	const commands = scripts()
 	commands[3] = command(["typecheck", "build"], "original build failed", 1)
 	commands.splice(7, 1)
 	const report = await inspectRepository({
@@ -244,7 +244,7 @@ test("a broken original typecheck still permits the upgrade install and independ
 		limits: { maxUpgrades: 1 },
 	})
 
-	// Withhold a passing verdict when the typecheck could not be compared.
+	// Give no passing verdict when the typecheck could not be compared.
 	const upgrade = report.upgrades[0]
 	assert.equal(upgrade?.coverage, "partial")
 	assert.equal(upgrade?.install.status, "passed")
@@ -253,8 +253,8 @@ test("a broken original typecheck still permits the upgrade install and independ
 })
 
 test("one replacement rebuilds the baseline, inspects untouched targets first and finishes the interrupted upgrade", async () => {
-	const initial = scripts([], [], [])
-	const replacement = scripts([], [], []).filter((entry) => entry.argv[2] !== "registry")
+	const initial = scripts()
+	const replacement = scripts().filter((entry) => entry.argv[2] !== "registry")
 	const major = replacement
 		.slice(-4)
 		.map((entry) => ({ ...entry, argv: entry.argv.map((arg) => (arg === "1.3.0" ? "2.0.0" : arg)) }))
@@ -304,7 +304,7 @@ test("one replacement rebuilds the baseline, inspects untouched targets first an
 })
 
 test("a second runtime must fit the original spend ceiling", async () => {
-	const sandbox = provider(scripts([], [], []))
+	const sandbox = provider(scripts())
 
 	// Quote each allocation independently.
 	sandbox.estimateMaxCost = () => 0.2
@@ -330,7 +330,7 @@ test("a second runtime must fit the original spend ceiling", async () => {
 })
 
 test("discovery lists every eligible target without installing, then checks one chosen workspace upgrade", async () => {
-	const commands = scripts([], [], [])
+	const commands = scripts()
 	const upgradeMenu = await inspectRepository({
 		repositoryUrl: fixtureUrl,
 		sandboxProvider: provider(commands.slice(0, 2)),
@@ -341,7 +341,7 @@ test("discovery lists every eligible target without installing, then checks one 
 	// Earlier callers can still request the same listing through the boolean option.
 	const earlier = await inspectRepository({
 		repositoryUrl: fixtureUrl,
-		sandboxProvider: provider(scripts([], [], []).slice(0, 2)),
+		sandboxProvider: provider(scripts().slice(0, 2)),
 		discoveryOnly: true,
 	})
 	assert.equal(earlier.selection.mode, "listUpgrades")

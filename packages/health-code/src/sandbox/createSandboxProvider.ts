@@ -1,20 +1,19 @@
-import { setTimeout as delay } from "node:timers/promises"
-import { gzipSync } from "node:zlib"
-import { ApiError, Runta } from "@runta/runta-sdk"
+import { Runta } from "@runta/runta-sdk"
 import type { CredentialSession } from "../agentContracts.ts"
-import { bounded, checkOperation } from "../collectEvents.ts"
+import { bounded, checkOperation } from "../boundOperation.ts"
 import {
 	type CommandResult,
 	InspectionError,
 	type Observation,
-	type Operation,
+	PatchOutputTooLargeError,
 	type Sandbox,
 	type SandboxProvider,
 	SandboxUnavailableError,
 } from "../contracts.ts"
-import { readPackageFile } from "../readPackageFile.ts"
-import { toRepositoryUrl } from "../toRepositoryUrl.ts"
+import { builtInLimits } from "../limitSettings.ts"
+import { toLimit } from "../readLimitSettings.ts"
 import { createModelRequestSandbox } from "./createModelRequestSandbox.ts"
+import { createSandboxDeletion } from "./createSandboxDeletion.ts"
 import { executeCommand, type Instance } from "./executeCommand.ts"
 import { confirmNetworkPolicy, validateRegistryHosts } from "./networkPolicy.ts"
 import { openCredentialSession } from "./openCredentialSession.ts"
@@ -25,14 +24,9 @@ import {
 	toArchivePath,
 	unsupportedVersionReason,
 } from "./packageManagerVersions.ts"
+import { prepareRepository, replacePolicy } from "./prepareRepository.ts"
 import { readProjectFile, writeProjectFile } from "./projectFiles.ts"
-import {
-	checkout,
-	packageManagerInstallFailures,
-	packageManagerInstallScript,
-	provision,
-	restore,
-} from "./provision.ts"
+import { packageManagerInstallFailures, packageManagerInstallScript, restore } from "./provision.ts"
 import { toSandboxPrefix } from "./reconcileSandboxes.ts"
 import {
 	availabilityReason,
@@ -40,18 +34,18 @@ import {
 	providerRequest,
 	type Runtime,
 	refusedAllocation,
-	remainingOperation,
 	runtimeCost,
 	translate,
 } from "./requestRuntime.ts"
 import { credentialTarget } from "./setCredentialBinding.ts"
 
-// accept deployment, resource and revision overrides at allocation time
+// accept deployment, resource and revision overrides at allocation time. the size defaults to 4 vCPUs and 16 GiB
 export type ProviderOptions = {
 	token?: string
 	fetch?: typeof fetch
 	deployment?: string
-	memoryMib?: 4096 | 8192
+	vcpus?: number
+	memoryMib?: number
 	revision?: string
 }
 
@@ -73,10 +67,12 @@ export function connectProvider(
 	revision?: string,
 	proveDeniedRequest = false,
 ): SandboxProvider {
-	// validate memory before pricing or creating the runtime
-	const memoryMib = options.memoryMib ?? 4096
-	if (![4096, 8192].includes(memoryMib)) {
-		throw new InspectionError("invalid-limits", "Unsupported sandbox memory size")
+	// validate the size before pricing or creating the runtime
+	const vcpus = toLimit("sandboxVcpus", options.vcpus)
+	const memoryMib =
+		toLimit("sandboxMemory", options.memoryMib === undefined ? undefined : options.memoryMib / 1024) * 1024
+	if (!Number.isInteger(vcpus) || !Number.isInteger(memoryMib / 1024)) {
+		throw new InspectionError("invalid-limits", "Set the sandbox size in whole vCPUs and whole GiB.")
 	}
 	const token = options.token ?? process.env.RUNTA_TOKEN
 	const prefix = options.deployment === undefined ? "health-code-" : toSandboxPrefix(options.deployment)
@@ -92,13 +88,12 @@ export function connectProvider(
 	const instances = new Map<string, Instance>()
 	const creating = new Map<string, Promise<Runtime>>()
 	const owned = new Set<string>()
-	const deletions = new Map<string, Promise<void>>()
 	function sdk(): Runta {
 		// create the sdk client only when an operation requires authentication
 		if (!token) {
 			throw new SandboxUnavailableError("authentication")
 		}
-		client ??= new Runta({ token, endpoint, timeoutMs: 30000 })
+		client ??= new Runta({ token, endpoint, timeoutMs: builtInLimits.providerClientMs, fetch: options.fetch })
 		return client
 	}
 	function state(sandbox: Sandbox): Instance {
@@ -130,77 +125,14 @@ export function connectProvider(
 			instance.commands--
 		}
 	}
-	function destroy(sandbox: Sandbox, operation: Operation): Promise<void> {
-		// share in-flight deletion requests for the same sandbox
-		const pending = deletions.get(sandbox.id)
-		if (pending) {
-			return pending
-		}
-		const deletion = deleteAllocation(sandbox, operation).finally(() => deletions.delete(sandbox.id))
-		deletions.set(sandbox.id, deletion)
-		return deletion
-	}
 
-	// delete only allocations owned by this provider
-	async function deleteAllocation(sandbox: Sandbox, operation: Operation): Promise<void> {
-		if (!owned.has(sandbox.id)) {
-			return
-		}
-		try {
-			await bounded((signal) => deleteWithRetries(sandbox, signal), operation)
-		} catch (error) {
-			// retry cleanup after an allocation that outlives its caller
-			const pending = creating.get(sandbox.id)
-			if (pending) {
-				void pending
-					.then(() => bounded((signal) => deleteWithRetries(sandbox, signal), { timeoutMs: 60000 }))
-					.catch(() => undefined)
-			}
-
-			// propagate the failed deletion while its deferred retry waits
-			throw error
-		}
-	}
-
-	// wait for pending creation before resolving the runtime by name
-	async function resolveAllocation(sandbox: Sandbox): Promise<Runtime> {
-		const pending = creating.get(sandbox.id)
-		if (pending) {
-			await pending.catch(() => undefined)
-		}
-		return instances.get(sandbox.id)?.runtime ?? (await sdk().runtimes.get(runtimeName(sandbox.id)))
-	}
-
-	// accept a missing runtime as evidence of a completed deletion
-	function deletedInstance(sandbox: Sandbox, error: unknown): boolean {
-		return error instanceof ApiError && error.statusCode === 404 && instances.has(sandbox.id)
-	}
-	async function deleteWithRetries(sandbox: Sandbox, signal: AbortSignal): Promise<void> {
-		for (let attempt = 0; attempt < 3; attempt++) {
-			try {
-				// check cancellation before and after resolving the allocation
-				checkOperation(signal)
-				const runtime = await resolveAllocation(sandbox)
-				checkOperation(signal)
-				await runtime.delete()
-				owned.delete(sandbox.id)
-				instances.delete(sandbox.id)
-				return
-			} catch (error) {
-				// clear ownership when the provider confirms deletion
-				if (!owned.has(sandbox.id) || deletedInstance(sandbox, error)) {
-					owned.delete(sandbox.id)
-					instances.delete(sandbox.id)
-					return
-				}
-				if (attempt === 2) {
-					// propagate the terminal deletion error after bounded retries
-					throw translate(error)
-				}
-				await delay(1000 * (attempt + 1), undefined, { signal })
-			}
-		}
-	}
+	// delete this provider's sandboxes, and find an untracked runtime by its deployment-scoped name
+	const destroy = createSandboxDeletion({
+		instances,
+		creating,
+		owned,
+		getRuntime: (sandboxId) => sdk().runtimes.get(runtimeName(sandboxId)),
+	})
 	return {
 		modelRequestSandbox: createModelRequestSandbox({ sdk, runtimeName, token, request: options.fetch ?? fetch }),
 
@@ -221,12 +153,15 @@ export function connectProvider(
 					{
 						stdin: JSON.stringify(request),
 						timeoutSecs: Math.ceil(operation.timeoutMs / 1000),
-						maxOutputBytes: 1024 * 1024,
+						maxOutputBytes: operation.maxOutputBytes ?? 64 * 1024 * 1024,
 					},
 				)
 
-				// require complete output before parsing the helper response
-				if (outcome.exitCode || outcome.stdoutTruncated) {
+				// stop reading output past the caller's bound, and require a clean exit before parsing it
+				if (outcome.stdoutTruncated) {
+					throw new PatchOutputTooLargeError()
+				}
+				if (outcome.exitCode) {
 					throw new InspectionError("patch-workspace", `Protected patch operation failed (${request.kind})`)
 				}
 				return JSON.parse(outcome.stdoutText) as string | null
@@ -260,7 +195,7 @@ export function connectProvider(
 				destroy: (cleanup) => destroy(sandbox, cleanup),
 			})
 		},
-		async checkAvailability(operation = { timeoutMs: 10000 }): Promise<void> {
+		async checkAvailability(operation = { timeoutMs: builtInLimits.controlCallMs }): Promise<void> {
 			if (!token) {
 				throw new SandboxUnavailableError("authentication")
 			}
@@ -283,7 +218,7 @@ export function connectProvider(
 			}, operation)
 		},
 		estimateMaxCost(durationMs): number {
-			return runtimeCost({ durationMs, vcpus: 2, memoryMib })
+			return runtimeCost({ durationMs, vcpus, memoryMib })
 		},
 		async createSandbox(name, operation): Promise<Sandbox> {
 			if (!/^health-code-[\da-f-]{36}$/.test(name)) {
@@ -301,9 +236,11 @@ export function connectProvider(
 				// track ownership before dispatching creation to the provider
 				owned.add(name)
 				const request = manager.create(runtimeName(name), {
-					vcpus: 2,
+					vcpus,
 					memoryMib,
 					memoryMaxMib: memoryMib,
+					ingressSpecs: [],
+					egressPolicy: { mode: "allowlist", allowedHosts: [], deniedHosts: [] },
 					timeoutMs: operation.timeoutMs,
 				})
 				creating.set(name, request)
@@ -316,6 +253,13 @@ export function connectProvider(
 						throw error
 					})
 					.finally(() => creating.delete(name))
+
+				// read the runtime back and confirm it started with no network before anything runs in it
+				const startedRuntimeInfo = await providerRequest(runtime.refreshInfo())
+				if (startedRuntimeInfo.ingressSpecs.length) {
+					throw new InspectionError("policy", "Sandbox started with ingress")
+				}
+				confirmNetworkPolicy([], startedRuntimeInfo.egressPolicy)
 
 				// initialize sandbox state before inspecting inherited configuration
 				instances.set(name, {
@@ -348,46 +292,7 @@ export function connectProvider(
 			}
 		},
 		async prepareRepository(sandbox, url, operation): Promise<string> {
-			return withCommand(state(sandbox), async (runtime) => {
-				const repositoryUrl = toRepositoryUrl(url)
-				const remaining = remainingOperation(operation)
-				await checked(runtime, ["sh", "-c", provision()], remaining())
-				for (const [local, remote] of [
-					["project.mjs", "project.mjs"],
-					["observe.mjs", "observe.mjs"],
-					["agent.mjs", "agent.mjs"],
-					["patch.mjs", "patch.mjs"],
-					["nodeTestReporter.mjs", "nodeTestReporter.mjs"],
-				] as const) {
-					// upload the guest bundle built into the release package
-					const contents = readPackageFile(`dist/${local}`)
-					remaining()
-					const archive = `/opt/health-code/${remote}.gz`
-					await providerRequest(runtime.files.write(archive, gzipSync(contents)))
-					await checked(runtime, ["gzip", "-df", archive], remaining())
-				}
-
-				// enable trusted guest tools and check out the inspected repository
-				await checked(runtime, ["chmod", "-R", "a+rX", "/opt/health-code"], remaining())
-				try {
-					return (
-						await checked(
-							runtime,
-							["sh", "-c", checkout, "checkout", repositoryUrl, operation.revision ?? revision ?? ""],
-							remaining(),
-						)
-					).trim()
-				} catch (error) {
-					// report unavailable repositories separately from provider failures
-					if (error instanceof InspectionError && error.code === "sandbox-command") {
-						throw new InspectionError(
-							"repository-unavailable",
-							"The sandbox could not clone the repository at that commit. Check that it is public and try again.",
-						)
-					}
-					throw error
-				}
-			})
+			return withCommand(state(sandbox), (runtime) => prepareRepository({ runtime, url, operation, revision }))
 		},
 		async setNetworkPolicy(sandbox, hosts, operation): Promise<void> {
 			const instance = state(sandbox)
@@ -399,17 +304,9 @@ export function connectProvider(
 			// reserve the runtime while replacing its registry policy
 			instance.locked = false
 			try {
-				validateRegistryHosts(hosts)
-				checkOperation(operation.signal)
-				await providerRequest(
-					instance.runtime.egress.setPolicy({ mode: "allowlist", allowedHosts: [...hosts], deniedHosts: [] }),
-				)
-				checkOperation(operation.signal)
-
 				// confirm the full egress policy before unlocking repository commands
-				const policy = await providerRequest(instance.runtime.egress.get())
-				checkOperation(operation.signal)
-				confirmNetworkPolicy(hosts, policy)
+				validateRegistryHosts(hosts)
+				await replacePolicy(instance.runtime, hosts, operation)
 				instance.hosts = [...hosts]
 				instance.locked = true
 			} finally {

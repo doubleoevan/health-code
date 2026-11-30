@@ -104,3 +104,36 @@ test("upgrade and feature mailboxes replay at their exact parent trees", { timeo
 		rmSync(root, { recursive: true, force: true })
 	}
 })
+
+test("a mailbox past 64 MiB exports whole, as the host's export reply allows", { timeout: 120_000 }, () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "health-code-history-")))
+	const source = join(root, "source")
+	try {
+		// commit a 65 MiB text file on top of a small base
+		mkdirSync(source)
+		mkdirSync(join(root, "work"))
+		const git = (args: string[]): string =>
+			execFileSync("git", ["-c", "commit.gpgSign=false", "-C", source, ...args], {
+				encoding: "utf8",
+				env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.invalid" },
+			}).trim()
+
+		// commit a small base
+		git(["init", "-q"])
+		writeFileSync(join(source, "index.ts"), "export const one = 1\n")
+		git(["add", "."])
+		git(["-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm", "base"])
+		const base = git(["rev-parse", "HEAD"])
+
+		// commit a file past 65 MiB on top of the base
+		writeFileSync(join(source, "large.txt"), `${"x".repeat(1023)}\n`.repeat(65 * 1024))
+		git(["add", "."])
+		git(["-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm", "large"])
+
+		// export the range through the helper's bounded git output
+		const mailbox = managePatch(root, { kind: "export", base, tip: git(["rev-parse", "HEAD"]) })
+		assert.ok(Buffer.byteLength(String(mailbox)) > 65 * 1024 * 1024)
+	} finally {
+		rmSync(root, { recursive: true, force: true })
+	}
+})

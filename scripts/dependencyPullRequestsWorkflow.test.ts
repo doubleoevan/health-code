@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
+import { limitSettings } from "health-code"
 
 type Step = { uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string> }
 type Job = {
 	if?: string
+	env?: Record<string, string>
 	uses?: string
 	permissions?: Record<string, string>
 	steps?: Step[]
@@ -131,6 +133,45 @@ test("the reusable workflow keeps every rule", () => {
 	const workflow = Bun.YAML.parse(workflowText) as Workflow
 	expect(Object.keys(workflow.jobs)).toEqual(["select", inspectionJob])
 	expect(workflowText.match(/secrets\.\w+/g)).toEqual(["secrets.RUNTA_TOKEN"])
+})
+
+test("the workflow passes each limit to the command under its setting, and checks every limit in the select job", () => {
+	const workflow = Bun.YAML.parse(workflowText) as Workflow & {
+		on: { workflow_call: { inputs: Record<string, { default?: unknown }> } }
+	}
+	const { inputs } = workflow.on.workflow_call
+	const selectJob = workflow.jobs.select
+	const inspectJob = workflow.jobs[inspectionJob]
+	const inspectStep = inspectJob?.steps?.find((step) => step.run?.includes("dependency-pull-request inspect"))
+
+	// check the cost and job time in the inspect job's env, and the time and check limits in its inspect step
+	const jobInputSettings = {
+		"max-cost-usd": "HEALTH_CODE_MAX_COST_USD",
+		"timeout-minutes": "HEALTH_CODE_TIMEOUT_MINUTES",
+	}
+	const stepInputSettings = {
+		"max-minutes": "HEALTH_CODE_MAX_MINUTES",
+		"install-minutes": "HEALTH_CODE_INSTALL_MINUTES",
+		"typecheck-minutes": "HEALTH_CODE_TYPECHECK_MINUTES",
+		"tests-minutes": "HEALTH_CODE_TESTS_MINUTES",
+	}
+	const toExpression = (input: string): string => `\${{ inputs.${input} }}`
+	for (const [input, setting] of Object.entries(jobInputSettings)) {
+		expect([input in inputs, inspectJob?.env?.[setting]]).toEqual([true, toExpression(input)])
+	}
+	for (const [input, setting] of Object.entries(stepInputSettings)) {
+		expect([inputs[input]?.default, inspectStep?.env?.[setting]]).toEqual(["", toExpression(input)])
+	}
+
+	// default to the command's own cost limit, and check every limit in the job that holds no secret
+	expect(inputs["max-cost-usd"]?.default).toBe(limitSettings.inspectionCost.defaultValue)
+	const sizeInputSettings = {
+		"sandbox-vcpus": "HEALTH_CODE_SANDBOX_VCPUS",
+		"sandbox-memory-gib": "HEALTH_CODE_SANDBOX_MEMORY_GIB",
+	}
+	for (const [input, setting] of Object.entries({ ...jobInputSettings, ...stepInputSettings, ...sizeInputSettings })) {
+		expect([setting, selectJob?.env?.[setting]]).toEqual([setting, toExpression(input)])
+	}
 })
 
 test("a broken copy of the reusable workflow fails each rule", () => {

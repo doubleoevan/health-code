@@ -58,7 +58,7 @@ test("only the starting visitor can stop a hosted inspection that nobody joined"
 			key,
 			head: { repositoryId: "1", sizeKiB: 1, revision: "a".repeat(40) },
 			now: Date.now(),
-			limits: toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100" }),
+			limits: toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100", HEALTH_CODE_MAX_COST_USD: "5" }),
 			identity: { visitor, network: visitor },
 			enqueue: () => store.enqueue(repository),
 		}).id

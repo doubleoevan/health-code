@@ -3,6 +3,7 @@ import { type AgentRole, agentRoleLabels, type CodeFeatureMatch } from "../agent
 import { rethrowInspectionFailure } from "../collectEvents.ts"
 import { SandboxUnavailableError } from "../contracts.ts"
 import type { ModelInspection } from "../inspection/inspectModels.ts"
+import { LimitReachedError } from "../limitReached.ts"
 import { buildPrompt, parseAnswer } from "../models/buildPrompt.ts"
 import { attemptBudget, requestOverheadBytes } from "../models/modelBudget.ts"
 import { hasSecret } from "../redactSecrets.ts"
@@ -13,6 +14,7 @@ import { measureFeature } from "./measureFeature.ts"
 import { NoEditsError } from "./prepareDependencies.ts"
 import { type decision, editToolBytes, readDecision } from "./proposeEdits.ts"
 import { requestAgentTurn } from "./requestAgentTurn.ts"
+import { toAttemptEndError, toAttemptLimitError, toTurnError } from "./toAttemptLimitError.ts"
 import {
 	cleanInstall,
 	type PatchEvidence,
@@ -22,6 +24,9 @@ import {
 	verifyTree,
 	workspace,
 } from "./verifyCandidate.ts"
+
+// the most of a requested test file the agent reads
+const maxTestSourceBytes = 64 * 1024
 
 export async function attemptUpgrade(
 	engine: ModelInspection,
@@ -37,6 +42,7 @@ export async function attemptUpgrade(
 		...toInstalledVersions(evidence),
 	}
 	const role = match ? "featureAdoption" : "repair"
+	evidence.context.attemptStarted = Date.now()
 	const budget = attemptBudget(role, engine.options.limits)
 	evidence.context.attemptEnd = budget.end
 	const files = new Set([
@@ -47,8 +53,11 @@ export async function attemptUpgrade(
 	// load the allowed source set and snapshot the starting candidate
 	const testFiles = discoveredTests(evidence.baselinePatchVerificationInputs)
 	await loadAllowedFiles({ evidence, state, files })
+	state.filesTip = state.tip
 	const initial = structuredClone(state)
 	const initialSource = initial.files
+
+	// start the attempt's turn and version tracking
 	engine.attempt = { role, attemptId: randomUUID() }
 	const publishedVersions = new Map<string, string[]>()
 	let started = false
@@ -84,8 +93,12 @@ export async function attemptUpgrade(
 			},
 		})
 
-		// request the next bounded model turn
-		const answer = await requestAgentTurn({ engine, evidence, role, prompt, started, budget })
+		// request the next bounded model turn. a ceiling the attempt's own cost or time set ends it with its reason
+		const answer = await requestAgentTurn({ engine, evidence, role, prompt, started, budget }).catch((error) => {
+			throw toTurnError({ error, engine, context: evidence.context, role, budget })
+		})
+
+		// read and apply the model's decision
 		started = true
 		let proposedEdit = false
 		try {
@@ -118,11 +131,18 @@ export async function attemptUpgrade(
 				throw error
 			}
 
+			// end the attempt when its own time ran out inside a check
+			const limitError = toAttemptLimitError({ error, context: evidence.context, role })
+			if (limitError instanceof LimitReachedError) {
+				state.actions.push(limitError.message)
+				throw limitError
+			}
+
 			// Retry only agent decisions the current sandbox can still verify.
 			lastEvidence = await reportRejectedTurn({ evidence, state, role, turn, error, proposedEdit })
 		}
 	}
-	throw new Error("No verified repair within the attempt limits")
+	throw toAttemptEndError({ engine, context: evidence.context, role, budget })
 }
 
 // list installed versions for direct dependencies in every workspace
@@ -215,9 +235,9 @@ async function readRequestedEvidence({
 				const bytes = Buffer.from(source)
 				return [
 					file,
-					bytes.length <= 12000
+					bytes.length <= maxTestSourceBytes
 						? source
-						: bytes.subarray(0, 12000).toString("utf8") + "\n[Remaining test source omitted at 12,000 bytes]",
+						: bytes.subarray(0, maxTestSourceBytes).toString("utf8") + "\n[Remaining test source omitted at 64 KiB]",
 				]
 			}),
 		)
@@ -270,9 +290,14 @@ async function collectDiagnostics(evidence: PatchEvidence, state: State): Promis
 
 	// restore the committed candidate before collecting diagnostics
 	await workspace(evidence, { kind: "restore", tip: state.tip })
-	for (const file of state.files.keys()) {
-		state.files.set(file, await workspace(evidence, { kind: "read", file }))
+	if (state.filesTip !== state.tip) {
+		for (const file of state.files.keys()) {
+			state.files.set(file, await workspace(evidence, { kind: "read", file }))
+		}
+		state.filesTip = state.tip
 	}
+
+	// rerun the checks on the restored candidate
 	requireBaseline(evidence)
 	const checks = await adapter.install()
 

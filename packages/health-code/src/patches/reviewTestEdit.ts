@@ -1,230 +1,20 @@
-import { parse } from "@babel/parser"
 import { isPackagePath } from "./isPackagePath.ts"
-import { isSyntax, type Syntax, syntaxOptions } from "./readSyntax.ts"
+import type { Syntax } from "./readSyntax.ts"
+import {
+	type Citation,
+	containsAssertion,
+	listTitles,
+	maskValues,
+	mockedModule,
+	readDescribeBody,
+	testName,
+	toOuterShape,
+	toTree,
+} from "./readTestSyntax.ts"
 
+// the kind of edit a review accepted
 type Review = { kind: "mock" } | { kind: "coverage"; names: string[] } | { kind: "expectation"; name: string }
-function toTree(text: string): Syntax[] {
-	const program = parse(text, syntaxOptions).program
-	return JSON.parse(
-		JSON.stringify([...program.directives, ...program.body], (key, value) =>
-			["loc", "start", "end", "extra", "leadingComments", "innerComments", "trailingComments"].includes(key)
-				? undefined
-				: value,
-		),
-	)
-}
-function testName(statement: Syntax): string | undefined {
-	// identify direct named test declarations
-	const call = statement.expression
 
-	// require a direct call to test or it
-	if (
-		!isSyntax(call) ||
-		call.type !== "CallExpression" ||
-		!isSyntax(call.callee) ||
-		!["test", "it"].includes(String(call.callee.name))
-	) {
-		return
-	}
-
-	// require a literal title and a separate test body
-	if (!Array.isArray(call.arguments) || call.arguments.length !== 2) {
-		return
-	}
-	const [title, fn] = call.arguments
-	if (title?.type === "StringLiteral" && ["ArrowFunctionExpression", "FunctionExpression"].includes(fn?.type)) {
-		return title.value
-	}
-}
-
-// trace matcher members back to an expect call
-function expectReceiver(node: unknown): boolean {
-	if (!isSyntax(node)) {
-		return false
-	}
-
-	// follow the receiver through chained matcher properties
-	if (node.type === "MemberExpression") {
-		return expectReceiver(node.object)
-	}
-	return node.type === "CallExpression" && isSyntax(node.callee) && node.callee.name === "expect"
-}
-
-// locate the changed literal in the cited release text
-function citedValue(quote: string, value: unknown): boolean {
-	const text = String(value)
-	if (!text) {
-		return quote.includes('""') || quote.includes("''")
-	}
-	const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-
-	// preserve token boundaries when matching expected values
-	const boundary = typeof value === "number" ? "[\\w.]" : "[\\w]"
-	return new RegExp(`(?<!${boundary})${escaped}(?!${boundary})`, "i").test(quote)
-}
-function documentsExpectedValue(citation: Citation, value: unknown): boolean {
-	const statement = citation.quote.toLowerCase().split(/,\s*not\b/)[0] ?? ""
-	const symbolAt = statement.indexOf(citation.symbol.toLowerCase())
-
-	// reject conditional or negated claims about the symbol
-	if (symbolAt < 0 || /\b(not|never|cannot|unless|if|might|may|could|sometimes)\b|n['’]t\b/.test(statement)) {
-		return false
-	}
-	const result = /\b(?:now\s+)?(?:returns?|yields?|produces?|resolves? to|defaults? to)\s+(.+)/.exec(
-		statement.slice(symbolAt),
-	)
-	return (
-		!!result?.[1] && citedValue(result[1].split(/\b(?:instead of|rather than|previously|formerly)\b/)[0] ?? "", value)
-	)
-}
-
-function assertionCall(expression: unknown): boolean {
-	// unwrap awaited assertions before checking the call
-	const value = isSyntax(expression) && expression.type === "AwaitExpression" ? expression.argument : expression
-	if (!isSyntax(value) || value.type !== "CallExpression" || !isSyntax(value.callee)) {
-		return false
-	}
-	const target = value.callee
-
-	// recognize supported assertion methods on their owning object
-	if (
-		target.name === "assert" ||
-		(isSyntax(target.object) &&
-			target.object.name === "assert" &&
-			isSyntax(target.property) &&
-			[
-				"ok",
-				"equal",
-				"strictEqual",
-				"notEqual",
-				"notStrictEqual",
-				"deepEqual",
-				"deepStrictEqual",
-				"notDeepEqual",
-				"notDeepStrictEqual",
-				"throws",
-				"rejects",
-				"doesNotThrow",
-				"doesNotReject",
-				"match",
-				"doesNotMatch",
-				"ifError",
-			].includes(String(target.property.name)))
-	) {
-		return true
-	}
-	return isSyntax(target.property) && /^to[A-Z]/.test(String(target.property.name)) && expectReceiver(target.object)
-}
-
-function containsAssertion(statement: Syntax): boolean {
-	const expression = statement.expression
-	if (!isSyntax(expression) || !Array.isArray(expression.arguments)) {
-		return false
-	}
-
-	// locate assertions inside the proposed test callback
-	const body = expression.arguments[1]?.body
-	if (!isSyntax(body)) {
-		return false
-	}
-	if (assertionCall(body)) {
-		return true
-	}
-
-	// require a block or a direct assertion expression
-	if (body.type !== "BlockStatement" || !Array.isArray(body.body)) {
-		return false
-	}
-	for (const line of body.body) {
-		const value = line.expression ?? line.argument
-
-		// recognize assertions returned or executed within the body
-		if (assertionCall(value)) {
-			return true
-		}
-		if (
-			[
-				"ReturnStatement",
-				"ThrowStatement",
-				"IfStatement",
-				"TryStatement",
-				"SwitchStatement",
-				"ForStatement",
-				"WhileStatement",
-				"DoWhileStatement",
-			].includes(line.type)
-		) {
-			return false
-		}
-	}
-	return false
-}
-
-function expectation(value: Syntax): Syntax | undefined {
-	if (value.type !== "CallExpression" || !Array.isArray(value.arguments) || !isSyntax(value.callee)) {
-		return
-	}
-	const member = value.callee
-
-	// require an ordinary method call for an editable expectation
-	if (member.type !== "MemberExpression" || member.computed || !isSyntax(member.property) || !isSyntax(member.object)) {
-		return
-	}
-	const method = member.property.name
-	const receiver = member.object
-	if (receiver.name === "assert" && ["equal", "strictEqual", "deepEqual", "deepStrictEqual"].includes(String(method))) {
-		// identify the expected argument in a supported equality assertion
-		return value.arguments[1]
-	}
-	if (
-		receiver.type === "CallExpression" &&
-		isSyntax(receiver.callee) &&
-		receiver.callee.name === "expect" &&
-		// restrict expect matchers to their expected-value argument
-		["toBe", "toEqual", "toStrictEqual"].includes(String(method))
-	) {
-		return value.arguments[0]
-	}
-}
-function containsSymbol(tree: unknown, symbol: string): boolean {
-	// search nested syntax for the cited api symbol
-	if (Array.isArray(tree)) {
-		return tree.some((child) => containsSymbol(child, symbol))
-	}
-	if (!isSyntax(tree)) {
-		return false
-	}
-
-	// compare node identifiers and descend into children
-	return (
-		(tree.type === "Identifier" && tree.name === symbol) ||
-		Object.values(tree).some((child) => containsSymbol(child, symbol))
-	)
-}
-type Citation = { symbol: string; quote: string }
-function maskValues(statement: Syntax, citation?: Citation): { shape: string; values: string[]; cited: boolean[] } {
-	// mask eligible expected literals while preserving the surrounding test
-	const cited: boolean[] = []
-	const values: string[] = []
-	const shape = JSON.stringify(statement, (_, value) => {
-		if (isSyntax(value)) {
-			const literal = expectation(value)
-
-			// collect the original literals and their release citations
-			if (literal && ["NumericLiteral", "StringLiteral", "BooleanLiteral"].includes(literal.type)) {
-				values.push(JSON.stringify(literal.value))
-				cited.push(
-					!!citation && containsSymbol(value, citation.symbol) && documentsExpectedValue(citation, literal.value),
-				)
-				literal.value = null
-			}
-		}
-
-		// preserve all other syntax for structural comparison
-		return value
-	})
-	return { shape, values, cited }
-}
 export function reviewNewTest(contents: string): { kind: "coverage"; names: string[] } {
 	const statements = toTree(contents).filter((statement) => statement.type !== "ImportDeclaration")
 
@@ -242,7 +32,17 @@ export function reviewNewTest(contents: string): { kind: "coverage"; names: stri
 	return { kind: "coverage", names }
 }
 
-function reviewAddedCases(previous: Syntax[], next: Syntax[]): Review {
+// accept named cases with assertions added among the unchanged statements. inside a describe block, reject any other
+// addition as an edit outside one named test
+function reviewAddedCases({
+	previous,
+	next,
+	isInBlock,
+}: {
+	previous: Syntax[]
+	next: Syntax[]
+	isInBlock: boolean
+}): Review {
 	let index = 0
 	const names: string[] = []
 	for (const statement of next) {
@@ -255,36 +55,15 @@ function reviewAddedCases(previous: Syntax[], next: Syntax[]): Review {
 
 		// reject additions without a named test and an assertion
 		if (!name) {
-			throw new Error("Added coverage must contain a named assertion")
+			throw new Error(isInBlock ? outsideOneTest : "Added coverage must contain a named assertion")
 		}
 		names.push(name)
 	}
 	if (index !== previous.length) {
 		// reject omissions from the original test file
-		throw new Error("Existing test structure changed")
+		throw new Error(isInBlock ? outsideOneTest : "Existing test structure changed")
 	}
 	return { kind: "coverage", names }
-}
-
-// recognize the module registration calls of vitest, jest and bun
-function mockedModule(statement: Syntax): Syntax | undefined {
-	const call = statement.expression
-	if (statement.type !== "ExpressionStatement" || !isSyntax(call) || call.type !== "CallExpression") {
-		return
-	}
-
-	// require a plain method call
-	const { callee } = call
-	if (!isSyntax(callee) || callee.computed || !isSyntax(callee.object) || !isSyntax(callee.property)) {
-		return
-	}
-
-	// require a literal module name as the first argument
-	const name = `${callee.object.name}.${callee.property.name}`
-	const module: unknown = Array.isArray(call.arguments) ? call.arguments[0] : undefined
-	if (["vi.mock", "vi.doMock", "jest.mock", "jest.doMock", "mock.module"].includes(name) && isSyntax(module)) {
-		return module.type === "StringLiteral" ? module : undefined
-	}
 }
 
 // accept a moved mock only when both paths belong to the upgraded package
@@ -321,16 +100,13 @@ function requireDistinctMocks(review: { previous: Syntax[]; next: Syntax[]; befo
 type ReviewTestEditOptions = { before: string; after: string; citation?: Citation; mockDependency?: string }
 
 /**
- * Accepts added test cases, one expected literal in an otherwise identical named test, or moved mock paths.
+ * Accepts added test cases, one expected literal in an otherwise identical named test, or moved mock paths, at the
+ * top level or inside unchanged describe blocks.
  */
 export function reviewTestEdit({ before, after, citation, mockDependency }: ReviewTestEditOptions): Review {
 	const previous = toTree(before)
 	const next = toTree(after)
-	if (next.length > previous.length) {
-		return reviewAddedCases(previous, next)
-	}
-
-	const changed = next.filter((item, index) => JSON.stringify(item) !== JSON.stringify(previous[index]))
+	const changed = toChangedStatements(previous, next)
 
 	// accept a set of changes made only of moved mock paths
 	const isMoved = (item: Syntax): boolean => {
@@ -342,22 +118,88 @@ export function reviewTestEdit({ before, after, citation, mockDependency }: Revi
 		return { kind: "mock" }
 	}
 
-	// reject any other change to several statements
-	if (next.length !== previous.length || changed.length !== 1 || !changed[0]) {
-		throw new Error("Existing test structure changed")
+	// reject a title repeated anywhere in the file. it matches two inventory cases
+	const review = reviewStatements({ previous, next, changed, citation, isInBlock: false })
+	const titles = listTitles(next)
+	const reviewedNames = toReviewedNames(review)
+	if (reviewedNames.some((name) => titles.filter((title) => title === name).length > 1)) {
+		throw new Error("The test title repeats in this file, so its result cannot be told apart")
+	}
+	return review
+}
+
+// the rejection for an edit that leaves the one named test it belongs to
+const outsideOneTest = "The test edit must stay inside one named test"
+
+// the test names a review accepted
+function toReviewedNames(review: Review): string[] {
+	if (review.kind === "coverage") {
+		return review.names
+	}
+	return review.kind === "expectation" ? [review.name] : []
+}
+
+// the statements of `next` that differ from the statement at the same index of `previous`
+function toChangedStatements(previous: Syntax[], next: Syntax[]): Syntax[] {
+	return next.filter((item, index) => JSON.stringify(item) !== JSON.stringify(previous[index]))
+}
+
+type ReviewStatementsOptions = {
+	previous: Syntax[]
+	next: Syntax[]
+	changed?: Syntax[]
+	citation?: Citation
+	isInBlock: boolean
+}
+
+// review one list of statements: the file's top level or the body of an unchanged describe block
+function reviewStatements({
+	previous,
+	next,
+	changed = toChangedStatements(previous, next),
+	citation,
+	isInBlock,
+}: ReviewStatementsOptions): Review {
+	if (next.length > previous.length) {
+		return reviewAddedCases({ previous, next, isInBlock })
 	}
 
-	// require one changed literal in the same named test
+	// reject any other change to several statements
+	if (next.length !== previous.length || changed.length !== 1 || !changed[0]) {
+		throw new Error(isInBlock ? outsideOneTest : "Existing test structure changed")
+	}
 	const index = next.indexOf(changed[0])
 	const old = previous[index],
 		proposed = next[index]
 	if (!old || !proposed) {
 		throw new Error("Unattributed test edit")
 	}
+
+	// recurse into a describe block whose title and everything outside its body are unchanged
+	const oldBlock = readDescribeBody(old),
+		newBlock = readDescribeBody(proposed)
+	if (oldBlock || newBlock) {
+		if (!oldBlock || !newBlock || toOuterShape(old, oldBlock) !== toOuterShape(proposed, newBlock)) {
+			throw new Error(outsideOneTest)
+		}
+		return reviewStatements({ previous: oldBlock, next: newBlock, citation, isInBlock: true })
+	}
+
+	// review a changed test case
+	return reviewExpectation({ old, proposed, citation })
+}
+
+type ReviewExpectationOptions = { old: Syntax; proposed: Syntax; citation?: Citation }
+
+// require one changed literal in the same named test, documented by the citation when there is one
+function reviewExpectation({ old, proposed, citation }: ReviewExpectationOptions): Review {
 	const name = testName(old)
+	if (!name || testName(proposed) !== name) {
+		throw new Error(outsideOneTest)
+	}
 	const left = maskValues(old),
 		right = maskValues(proposed, citation)
-	if (!name || left.shape !== right.shape || left.values.filter((value, i) => value !== right.values[i]).length !== 1) {
+	if (left.shape !== right.shape || left.values.filter((value, i) => value !== right.values[i]).length !== 1) {
 		throw new Error("Test edit changed more than one literal expectation")
 	}
 

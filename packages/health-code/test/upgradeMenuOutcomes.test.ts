@@ -114,7 +114,7 @@ test("a registry response over the caller's limit is skipped with the limit name
 		request: github.request,
 	})
 	assert.deepEqual(upgradeMenu.dependencies, [])
-	assert.deepEqual(upgradeMenu.skipped, ["widget: registry response is over the 1 MiB limit"])
+	assert.deepEqual(upgradeMenu.skipped, ["widget: registry record is too large to read, over the 1 MiB limit"])
 })
 
 test("an oversized file is rejected from its listed size before it is requested", async () => {
@@ -279,6 +279,20 @@ test("the time bound ends the github reads with a deadline and the registry look
 	assert.match(upgradeMenu.issue ?? "", /registry lookup timed out/)
 })
 
+test("an upgrade menu that reaches its own time limit names the limit and the option that raises it", async () => {
+	const stall = (_url: URL, init: RequestInit): Promise<Response> =>
+		new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+	const github = createFakeGithub({ repositories: { "example/project": toFakeRepository("npm") }, intercept: stall })
+	const error = await readFailure(
+		listUpgrades({ repositoryUrl: fakeRepositoryUrl, limits: { maxDurationMs: 1000 }, request: github.request }),
+	)
+	assert.equal(error.code, "deadline")
+	assert.equal(
+		error.message,
+		"Reading the repository from GitHub took too long after 0.0 MiB. The upgrade menu ran 1 second and reached its 1-second limit. Raise limits.maxDurationMs to give it more.",
+	)
+})
+
 test("a caller's cancellation is reported as cancelled", async () => {
 	const controller = new AbortController()
 	const github = createFakeGithub({
@@ -318,4 +332,78 @@ test("a typed failure ends the events with the failure event and its code", asyn
 		assert.equal(last?.type === "inspection.failed" && last.message, error.message)
 		assert.equal(events.filter((event) => /^inspection\.(failed|finished)$/.test(event.type)).length, 1)
 	}
+})
+
+test("a workspace of 2,000 packages reads through GitHub on the default limits", async () => {
+	const files = new Map(toFakeRepository("pnpm").files)
+	const importers: Record<string, unknown> = {
+		".": { dependencies: { widget: { specifier: "1.2.0", version: "1.2.0" } } },
+	}
+	files.delete("packages/child/package.json")
+
+	// give each package its own manifest and lockfile entry
+	for (let index = 0; index < 2000; index++) {
+		const directory = `packages/package-${index}`
+		files.set(
+			`${directory}/package.json`,
+			JSON.stringify({ name: `package-${index}`, dependencies: { widget: "1.1.0" } }),
+		)
+		importers[directory] = { dependencies: { widget: { specifier: "1.1.0", version: "1.1.0" } } }
+	}
+	files.set("pnpm-lock.yaml", JSON.stringify({ lockfileVersion: "9.0", importers }))
+
+	// read every manifest and offer the upgrade
+	const github = createFakeGithub({ repositories: { "example/project": { files } }, versions })
+	const upgradeMenu = await listUpgrades({ repositoryUrl: fakeRepositoryUrl, request: github.request })
+	assert.equal(upgradeMenu.unreadable, undefined, upgradeMenu.unreadable?.message ?? "")
+	assert.equal(upgradeMenu.dependencies[0]?.dependency, "widget")
+})
+
+test("a registry record past the default bound is named with it, and records as large as the largest real ones still read", async () => {
+	// stream a record of the given size in MiB with one eligible release
+	const encoder = new TextEncoder()
+	const toRecord = (mebibytes: number): Response => {
+		const chunk = new Uint8Array(1024 * 1024).fill(120)
+		let sentChunkCount = 0
+		const body = new ReadableStream<Uint8Array>({
+			start: (controller) => controller.enqueue(encoder.encode('{"versions":{"1.99.0":{}},"padding":"')),
+			pull: (controller) => {
+				if (sentChunkCount++ < mebibytes) {
+					controller.enqueue(chunk)
+					return
+				}
+				controller.enqueue(encoder.encode('"}'))
+				controller.close()
+			},
+		})
+		return new Response(body, { headers: { "content-type": "application/json" } })
+	}
+
+	// lock each package at 1.2.0, with record sizes past the largest recorded full records
+	const sizes: Record<string, number> = {
+		widget: 130,
+		next: 31,
+		vite: 38,
+		playwright: 38,
+		"@typescript-eslint/eslint-plugin": 38,
+	}
+	const names = Object.keys(sizes)
+	const files = new Map(toFakeRepository("npm").files)
+	const dependencies = Object.fromEntries(names.map((name) => [name, "1.2.0"]))
+	const packages = Object.fromEntries(names.map((name) => [`node_modules/${name}`, { version: "1.2.0" }]))
+	files.set("package.json", JSON.stringify({ name: "example-project", packageManager: "npm@11.11.0", dependencies }))
+	files.set("package-lock.json", JSON.stringify({ name: "example-project", lockfileVersion: 3, packages }))
+	const github = createFakeGithub({
+		repositories: { "example/project": { files } },
+		registry: (name) => toRecord(sizes[name] ?? 0),
+	})
+
+	// name the record past its bound and offer the upgrade for each large package
+	const upgradeMenu = await listUpgrades({
+		repositoryUrl: fakeRepositoryUrl,
+		request: github.request,
+		limits: { registryConcurrency: 1 },
+	})
+	assert.deepEqual(upgradeMenu.skipped, ["widget: registry record is too large to read, over the 96 MiB limit"])
+	assert.deepEqual(upgradeMenu.dependencies.map((choice) => choice.dependency).sort(), names.slice(1).sort())
 })

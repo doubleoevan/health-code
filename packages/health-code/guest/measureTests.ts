@@ -1,8 +1,11 @@
-import { execFileSync, spawnSync } from "node:child_process"
+import { execFileSync } from "node:child_process"
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { TestInventory } from "../src/contracts.ts"
-import { collectBunInventory, collectJsonInventory } from "./collectTestInventory.ts"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
+import { toInventory } from "./collectTestInventory.ts"
+import { testCaptureBytes } from "./readTestReport.ts"
+import { spawnTests } from "./runTestScripts.ts"
 
 export function writeInventoryPages(directory: string, inventory: TestInventory): void {
 	mkdirSync(directory)
@@ -25,28 +28,31 @@ export function writeInventoryPages(directory: string, inventory: TestInventory)
 /**
  * Runs tests and captures their reporter output on a size-limited filesystem.
  */
-export function measureTests(directory: string, argv: string[]): number {
+export async function measureTests(directory: string, argv: string[]): Promise<number> {
 	// require the supervisor's capture directory and a test command
-	const [file, ...args] = argv
-	if (!file || !/^\/var\/lib\/health-code\/tests-[a-f0-9-]{36}$/.test(directory)) {
-		throw new Error("Invalid test capture")
+	if (!argv[0] || !/^\/var\/lib\/health-code\/tests-[a-f0-9-]{36}$/.test(directory)) {
+		throw new Error(guestFailureReasons.invalidTestCapture)
 	}
 
-	// mount a size-limited filesystem for reporter output
+	// mount a size-limited filesystem for reporter output, which the workspace reports of one run share
 	mkdirSync(directory, { mode: 0o700 })
 	const raw = join(directory, "raw")
 	mkdirSync(raw)
-	execFileSync("/usr/bin/mount", ["-t", "tmpfs", "-o", "size=16m,nosuid,nodev,noexec", "tmpfs", raw])
+	execFileSync("/usr/bin/mount", ["-t", "tmpfs", "-o", `size=${testCaptureBytes},nosuid,nodev,noexec`, "tmpfs", raw])
 	try {
-		// create a writable report before running repository tests
-		const report = join(raw, "report")
+		// create the report folder the test command mounts, with room for one report per workspace beside the report.
+		// the sticky bit keeps repository code from replacing this process's report with a link
+		const reportFolder = join(raw, "report")
+		mkdirSync(reportFolder)
+		chmodSync(reportFolder, 0o1777)
+		const report = join(reportFolder, "report")
 		writeFileSync(report, "", { flag: "wx" })
 		chmodSync(report, 0o666)
-		const execution = spawnSync(file, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
 
-		// reject interrupted or incomplete test executions
-		if (execution.error || execution.signal || execution.status === null) {
-			throw new Error("Test process did not finish")
+		// keep a bounded tail of stderr and drop stdout. no output size can then stop the capture
+		const execution = await spawnTests({ argv, stdout: "ignore", maxStderrBytes: testCaptureBytes })
+		if (execution.status === null) {
+			throw new Error(guestFailureReasons.testProcessUnfinished)
 		}
 		if (execution.status !== 0) {
 			process.stderr.write(execution.stderr.slice(-60000))
@@ -66,9 +72,7 @@ export function measureTests(directory: string, argv: string[]): number {
 
 		// reconcile the report with the runner's terminal evidence
 		const text = readFileSync(report, "utf8")
-		const inventory = text.trimStart().startsWith("<")
-			? collectBunInventory(text, execution.stderr)
-			: collectJsonInventory(text, "/project")
+		const inventory = toInventory({ text, stderr: execution.stderr, root: "/project" })
 		writeInventoryPages(join(directory, "inventory"), inventory)
 		copyFileSync(report, join(directory, "report"))
 

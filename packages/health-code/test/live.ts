@@ -116,7 +116,7 @@ test("the sandbox runs the Bun version a repository declares", { skip, timeout: 
 
 	// the version that ran is the declared one, downloaded and verified before any repository command
 	assert.ok("name" in report.packageManager, JSON.stringify(report.packageManager))
-	assert.equal(report.packageManager.source, "repository", JSON.stringify(report.packageManager))
+	assert.equal(report.packageManager.source, "declared", JSON.stringify(report.packageManager))
 	assert.equal(report.packageManager.version, report.packageManager.declared?.version)
 	const install = report.timeline.find(
 		(event) => event.type === "step.finished" && event.summary.startsWith("Install Bun"),

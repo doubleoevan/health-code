@@ -4,7 +4,6 @@
 	"kind": "upgrade",
 	"repositoryUrl": "https://github.com/runta-dev/errand",
 	"commit": "a20b925b740b8e3ab1f639b53e3adc1e913f39fb",
-	"memoryMib": 8192,
 	"upgrade": {
 		"dependency": "@vitejs/plugin-react",
 		"from": "5.2.0",

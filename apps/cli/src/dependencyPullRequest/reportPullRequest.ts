@@ -1,13 +1,9 @@
-import { readFile } from "node:fs/promises"
-import { join } from "node:path"
-import { isPackageName, type PullRequestTarget, readPullRequestTarget } from "health-code"
-import { z } from "zod"
+import { isPackageName, type PullRequestTarget, readPullRequestTarget, toUsageCosts } from "health-code"
 import { toPatchBranch } from "../openPullRequest.ts"
-import { parseJson } from "../parseJson.ts"
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
 import { addWeekSpend, type MarkStatus, readMark, writeMark } from "./inspectionMarks.ts"
-import { type InspectState, inspectStateSchema, stateFilename } from "./inspectPullRequest.ts"
+import type { InspectState } from "./inspectPullRequest.ts"
 import {
 	type InspectDecision,
 	type PullRequestSettings,
@@ -17,13 +13,21 @@ import {
 } from "./pullRequestSettings.ts"
 import { removeLabel, replaceComment, setStatus, toOutputFolder, toRunUrl } from "./pullRequestWrites.ts"
 import {
+	readReport,
+	readSpend,
+	readState,
+	type SavedReport,
+	type SavedUpgrade,
+	type SavedUsage,
+} from "./readSavedInspection.ts"
+import {
 	type InspectedUpgrade,
 	type NotInspected,
 	toInspectedComment,
 	toNotInspectedComment,
 	toUsd,
+	toWorkflowLimitReachedText,
 	type Verdict,
-	verdicts,
 } from "./toPullRequestComment.ts"
 
 type ReportOptions = { environment: NodeJS.ProcessEnv; request?: typeof fetch; signal?: AbortSignal; now?: number }
@@ -39,36 +43,10 @@ type ReportContext = {
 	readTarget: () => Promise<PullRequestTarget>
 }
 
-// the fields of a saved Inspection Report that the comment, the status and the week's spend read
-const checkSchema = z.object({ status: z.enum(["passed", "failed", "untested"]) })
-const reportSchema = z.object({
-	limits: z.object({ maxCostUsd: z.number() }).optional(),
-	runtimeUsage: z
-		.object({ modelCostUsd: z.number(), runtimes: z.array(z.object({ upperBoundUsd: z.number() })) })
-		.optional(),
-	upgrades: z.array(
-		z.object({
-			dependency: z.string(),
-			to: z.string(),
-			verdict: z.enum(verdicts),
-			install: checkSchema,
-			typecheck: checkSchema,
-			tests: checkSchema,
-			patches: z.array(z.unknown()),
-			newDependencies: z.array(z.object({ name: z.string() })).default([]),
-		}),
-	),
-})
-type SavedReport = z.infer<typeof reportSchema>
-type SavedUpgrade = SavedReport["upgrades"][number]
-
-// the cost an inspection counts when its report holds no measured cost: the library's default inspection limit
-const unmeasuredCostUsd = 15
-
 const commitStateByVerdict: Record<Verdict, MarkStatus["state"]> = {
 	"Passes as is": "success",
-	Fixed: "success",
-	"Fixed with test changes": "success",
+	Fixed: "failure",
+	"Fixed with test changes": "failure",
 	"Can't fix": "failure",
 	Untested: "error",
 }
@@ -131,7 +109,7 @@ async function reportWithoutInspection(context: ReportContext, decision: ReportD
 	// copy the result of the marked inspection to the new head
 	const mark = upgrade && (await readMark(client, { dependency: upgrade.dependency, to: upgrade.to }))
 	if (mark?.status && mark.pullRequest === pullRequest && headCommit) {
-		await setStatus(client, { commit: headCommit, status: mark.status, targetUrl: toRunUrl(context.environment) })
+		await setStatus(client, { commit: headCommit, status: mark.status, targetUrl: toStatusUrl(context, mark.status) })
 	}
 }
 
@@ -140,7 +118,7 @@ async function reportCap(
 	{ pullRequest, headCommit }: { pullRequest: number; headCommit?: string },
 ): Promise<void> {
 	// end the wait of a job that reads the status
-	const description = `Not inspected: this week's cap of ${toUsd(settings.weeklyCapUsd)} is reached`
+	const description = `Not inspected: the weekly cost cap of ${toUsd(settings.weeklyCostCapUsd)} is reached`
 	if (headCommit) {
 		const status = { state: "error" as const, description }
 		await setStatus(client, { commit: headCommit, status, targetUrl: toRunUrl(environment) })
@@ -148,7 +126,7 @@ async function reportCap(
 
 	// comment once unless the caller asked for the status only
 	if (settings.atCap === "comment") {
-		const comment = toNotInspectedComment({ kind: "cap", weeklyCapUsd: settings.weeklyCapUsd }, settings.label)
+		const comment = toNotInspectedComment({ kind: "cap", weeklyCostCapUsd: settings.weeklyCostCapUsd }, settings.label)
 		await replaceComment(client, { pullRequest, body: comment })
 	}
 }
@@ -177,22 +155,29 @@ async function reportInspection(context: ReportContext, decision: InspectDecisio
 		return
 	}
 
-	// read the result and name the status it gives
+	// read the result, the pull request that holds its patch and the status they give
 	const report = await readReport(output)
 	const savedUpgrade = report?.upgrades.find((item) => item.dependency === upgrade.dependency && item.to === upgrade.to)
-	const status = toStatus(savedUpgrade, state)
+	const repairBranch = state.repairBranch ?? toPatchBranch(upgrade, state.baseBranch)
+	const repairPullRequest = savedUpgrade?.patches.length
+		? await readRepairPullRequest(client, { branch: repairBranch, baseBranch: state.baseBranch }).catch(() => undefined)
+		: undefined
+
+	// give the status and the Inspection mark the limit that stopped it
+	const limitReachedText = toSavedLimitReachedText({ state, report, savedUpgrade })
+	const status = toStatus({ savedUpgrade, state, repairPullRequest, limitReachedText })
 	const startedAt = state.startedAt ?? new Date(context.now).toISOString()
 	const mark = { dependency: upgrade.dependency, to: upgrade.to, pullRequest, startedAt, status }
 
 	// attempt every write, so one that fails leaves no pending status, uncounted cost or unfinished mark
 	const writeComment = async (): Promise<void> => {
-		const comment = await toComment({ context, decision, state, report, savedUpgrade })
+		const comment = toComment({ context, decision, state, report, savedUpgrade, repairPullRequest, limitReachedText })
 		await replaceComment(client, { pullRequest, body: comment })
 	}
 	const writes = await Promise.allSettled([
-		setStatus(client, { commit: headCommit, status, targetUrl }),
+		setStatus(client, { commit: headCommit, status, targetUrl: toStatusUrl(context, status) }),
 		setStatusOnNewHead(context, { decision, status }),
-		addSpend({ context, baseCommit, state, report, hasResult: Boolean(savedUpgrade) }),
+		addSpend({ context, baseCommit, state, report, spend: await readSpend(output), hasResult: Boolean(savedUpgrade) }),
 		writeMark(client, { mark, baseCommit }),
 		writeComment(),
 	])
@@ -204,10 +189,10 @@ async function reportInspection(context: ReportContext, decision: InspectDecisio
 
 // give a head the pull request moved to during the inspection the same status, when it holds the same upgrade
 async function setStatusOnNewHead(
-	{ client, environment, readTarget }: ReportContext,
+	context: ReportContext,
 	{ decision, status }: { decision: InspectDecision; status: MarkStatus },
 ): Promise<void> {
-	const target = await readTarget()
+	const target = await context.readTarget()
 	if (!("upgrade" in target) || target.headCommit === decision.headCommit) {
 		return
 	}
@@ -216,26 +201,60 @@ async function setStatusOnNewHead(
 	const { dependency, to } = decision.upgrade
 	const isSameUpgrade = target.upgrade.dependency === dependency && target.upgrade.to === to
 	if (isSameUpgrade && target.baseCommit === decision.baseCommit) {
-		await setStatus(client, { commit: target.headCommit, status, targetUrl: toRunUrl(environment) })
+		await setStatus(context.client, { commit: target.headCommit, status, targetUrl: toStatusUrl(context, status) })
 	}
 }
 
-// treat a missing or unreadable state file as an inspection that never started
-async function readState(output: string): Promise<InspectState> {
-	const text = await readFile(join(output, stateFilename), "utf8").catch(() => "")
-	const state = inspectStateSchema.safeParse(parseJson(text))
-	return state.success ? state.data : { phase: "blocked" }
+// name the limit that stopped the job, the Inspection or the untested upgrade's first check
+function toSavedLimitReachedText({
+	state,
+	report,
+	savedUpgrade,
+}: {
+	state: InspectState
+	report?: SavedReport
+	savedUpgrade?: SavedUpgrade
+}): string | undefined {
+	// take the limit from the state, the report or an untested check, in that order
+	const checks =
+		savedUpgrade?.verdict === "Untested" ? [savedUpgrade.install, savedUpgrade.typecheck, savedUpgrade.tests] : []
+	const limitReached =
+		state.limitReached ?? report?.limitReached ?? checks.find((check) => check.limitReached)?.limitReached
+	return limitReached && toWorkflowLimitReachedText(limitReached)
 }
 
-async function readReport(output: string): Promise<SavedReport | undefined> {
-	const text = await readFile(join(output, "inspection-report.json"), "utf8").catch(() => "")
-	return reportSchema.safeParse(parseJson(text)).data
-}
+function toStatus({
+	savedUpgrade,
+	state,
+	repairPullRequest,
+	limitReachedText,
+}: {
+	savedUpgrade?: SavedUpgrade
+	state: InspectState
+	repairPullRequest?: number
+	limitReachedText?: string
+}): MarkStatus {
+	// name the limit that left the upgrade untested or ended the inspection
+	if (limitReachedText && (!savedUpgrade || savedUpgrade.verdict === "Untested")) {
+		return { state: "error", description: limitReachedText }
+	}
 
-function toStatus(savedUpgrade: SavedUpgrade | undefined, state: InspectState): MarkStatus {
+	// name the Verdict, and for a fix that lives in another pull request, where it is
 	if (savedUpgrade) {
 		const { verdict } = savedUpgrade
-		return { state: commitStateByVerdict[verdict], description: `Verdict: ${verdict}` }
+		const status = { state: commitStateByVerdict[verdict], description: `Verdict: ${verdict}` }
+		if (verdict !== "Fixed" && verdict !== "Fixed with test changes") {
+			return status
+		}
+
+		// fail the dependency pull request's head and link the fix when one is open
+		return repairPullRequest
+			? {
+					...status,
+					description: `${status.description}. The fix is in #${repairPullRequest}`,
+					repairPullRequest,
+				}
+			: { ...status, description: `${status.description}. No pull request holds the fix` }
 	}
 
 	// tell a rejected version from an inspection that ended early
@@ -245,35 +264,37 @@ function toStatus(savedUpgrade: SavedUpgrade | undefined, state: InspectState): 
 	return { state: "error", description }
 }
 
-async function toComment({
+function toComment({
 	context,
 	decision,
 	state,
 	report,
 	savedUpgrade,
+	repairPullRequest,
+	limitReachedText,
 }: {
 	context: ReportContext
 	decision: InspectDecision
 	state: InspectState
+
+	// the saved result, the pull request that holds its patch and the limit that stopped it
 	report?: SavedReport
 	savedUpgrade?: SavedUpgrade
-}): Promise<string> {
-	// say that an inspection without a result was rejected or did not finish
+	repairPullRequest?: number
+	limitReachedText?: string
+}): string {
+	// say that an inspection without a result was rejected, reached a limit or did not finish
 	const { settings, environment, client } = context
 	const { upgrade, baseCommit, movedWith } = decision
 	if (!savedUpgrade) {
-		const notInspected: NotInspected = state.rejection
-			? { kind: "rejected", rejection: state.rejection }
-			: { kind: "did-not-finish", dependency: upgrade.dependency, to: upgrade.to, runUrl: toRunUrl(environment) }
-		return toNotInspectedComment(notInspected, settings.label)
+		return toNotInspectedComment(toNotInspected({ state, upgrade, limitReachedText, environment }), settings.label)
 	}
 
-	// compare the packages the patch moves with the packages the bot's pull request moves
+	// compare the packages the patch moves with the packages the dependency pull request moves
 	const patchDependencies = savedUpgrade.newDependencies.map((item) => item.name).filter(isPackageName)
 	const pullRequestDependencies = movedWith.map((item) => item.dependency)
-	const patchPullRequestUrl = savedUpgrade.patches.length
-		? await readPatchPullRequestUrl(client, upgrade).catch(() => undefined)
-		: undefined
+	const repairPullRequestUrl = repairPullRequest ? toPullRequestUrl(client, repairPullRequest) : undefined
+	const costs = report?.runtimeUsage && toUsageCosts(report.runtimeUsage)
 
 	// show only values the report or the target sets
 	const inspectedUpgrade: InspectedUpgrade = {
@@ -287,34 +308,60 @@ async function toComment({
 			tests: savedUpgrade.tests.status,
 		},
 		hasPatch: savedUpgrade.patches.length > 0,
-		patchPullRequestUrl,
+		repairPullRequestUrl,
 		patchOnlyDependencies: patchDependencies.filter((name) => !pullRequestDependencies.includes(name)),
 		pullRequestOnlyDependencies: pullRequestDependencies.filter((name) => !patchDependencies.includes(name)),
-		...toCosts(report),
+		limitReachedText,
+		modelCostUsd: costs?.modelUsd,
+		sandboxCostUsd: costs?.sandboxUsd,
 		reportUrl: toReportUrl(environment),
 	}
 	return toInspectedComment(inspectedUpgrade)
 }
 
-// find the open pull request of the upgrade's patch branch and build its address from its number
-async function readPatchPullRequestUrl(
-	client: GithubClient,
-	upgrade: { dependency: string; to: string },
-): Promise<string | undefined> {
-	const [owner] = client.repository.split("/")
-	const head = encodeURIComponent(`${owner}:${toPatchBranch(upgrade)}`)
-	const answer = await client.get(`/pulls?state=open&head=${head}`)
-	const number = readProperty(answer.body, 0, "number")
-	return typeof number === "number" ? `https://github.com/${client.repository}/pull/${number}` : undefined
+// the inspect step's state, the upgrade, the limit that stopped it and the job's environment
+type ToNotInspectedOptions = {
+	state: InspectState
+	upgrade: InspectDecision["upgrade"]
+	limitReachedText?: string
+	environment: NodeJS.ProcessEnv
 }
 
-function toCosts(report: SavedReport | undefined): { modelCostUsd?: number; sandboxCostUsd?: number } {
-	const usage = report?.runtimeUsage
-	if (!usage) {
-		return {}
+// prefer a rejection, then a reached limit, then an inspection that did not finish
+function toNotInspected({ state, upgrade, limitReachedText, environment }: ToNotInspectedOptions): NotInspected {
+	if (state.rejection) {
+		return { kind: "rejected", rejection: state.rejection }
 	}
-	const sandboxCostUsd = usage.runtimes.reduce((sum, runtime) => sum + runtime.upperBoundUsd, 0)
-	return { modelCostUsd: usage.modelCostUsd, sandboxCostUsd }
+
+	// link the workflow run for an inspection that stopped early
+	const unfinishedFields = { dependency: upgrade.dependency, to: upgrade.to, runUrl: toRunUrl(environment) }
+	if (limitReachedText) {
+		return { kind: "limit-reached", limitReachedText, ...unfinishedFields }
+	}
+	return { kind: "did-not-finish", ...unfinishedFields }
+}
+
+// find the number of the open pull request on the repair's branch, into its base when one is recorded
+async function readRepairPullRequest(
+	client: GithubClient,
+	{ branch, baseBranch }: { branch: string; baseBranch?: string },
+): Promise<number | undefined> {
+	const [owner] = client.repository.split("/")
+	const head = encodeURIComponent(`${owner}:${branch}`)
+	const baseFilter = baseBranch ? `&base=${encodeURIComponent(baseBranch)}` : ""
+	const answer = await client.get(`/pulls?state=open&head=${head}${baseFilter}`)
+	const number = readProperty(answer.body, 0, "number")
+	return typeof number === "number" && Number.isSafeInteger(number) && number > 0 ? number : undefined
+}
+
+// build a pull request's address from this repository's name, never from stored text
+function toPullRequestUrl(client: GithubClient, pullRequest: number): string {
+	return `https://github.com/${client.repository}/pull/${pullRequest}`
+}
+
+// link a status to the pull request that holds the fix, or to the workflow run
+function toStatusUrl({ client, environment }: ReportContext, status: MarkStatus): string | undefined {
+	return status.repairPullRequest ? toPullRequestUrl(client, status.repairPullRequest) : toRunUrl(environment)
 }
 
 // link the saved report's artifact, or the workflow run that holds it
@@ -330,12 +377,14 @@ async function addSpend({
 	baseCommit,
 	state,
 	report,
+	spend,
 	hasResult,
 }: {
 	context: ReportContext
 	baseCommit: string
 	state: InspectState
 	report?: SavedReport
+	spend?: SavedUsage
 	hasResult: boolean
 }): Promise<void> {
 	// skip a version that was rejected before any sandbox started
@@ -343,10 +392,9 @@ async function addSpend({
 		return
 	}
 
-	// count the measured cost, or the inspection's cost limit when none was measured
-	const { modelCostUsd, sandboxCostUsd } = toCosts(report)
-	const measuredUsd =
-		modelCostUsd === undefined || sandboxCostUsd === undefined ? undefined : modelCostUsd + sandboxCostUsd
-	const usd = measuredUsd ?? report?.limits?.maxCostUsd ?? unmeasuredCostUsd
-	await addWeekSpend(context.client, { usd, baseCommit, now: context.now })
+	// count the measured cost, and the cost limit the run had only when nothing was measured
+	const usage = report?.runtimeUsage ?? spend
+	const measuredUsd = usage && toUsageCosts(usage).totalUsd
+	const costLimitUsd = state.costLimitUsd ?? report?.limits?.maxCostUsd ?? context.settings.maxCostUsd
+	await addWeekSpend(context.client, { usd: measuredUsd ?? costLimitUsd, baseCommit, now: context.now })
 }

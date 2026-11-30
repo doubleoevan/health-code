@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs"
 import { join, sep } from "node:path"
 import type { PackageManager } from "../src/contracts.ts"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
 import {
 	isIgnoredProjectName,
 	listLockfileNames,
@@ -11,12 +12,12 @@ import {
 	selectWorkspaceDirectories,
 } from "../src/upgrades/readLockedDependencies.ts"
 
-export function readText(path: string): string {
+export function readText(path: string, maxBytes = 16 * 1024 * 1024): string {
 	// limit reads to bounded files inside the project
 	const full = realpathSync(path)
 	const base = realpathSync(".")
-	if (!full.startsWith(base + sep) || lstatSync(full).size > 16 * 1024 * 1024) {
-		throw new Error("Project file exceeds limits")
+	if (!full.startsWith(base + sep) || lstatSync(full).size > maxBytes) {
+		throw new Error(guestFailureReasons.projectFileLimit)
 	}
 	return readFileSync(full, "utf8")
 }
@@ -33,7 +34,7 @@ export function filesUnder(root: string): string[] {
 	function visit(dir: string): void {
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			if (++count > maxProjectFiles) {
-				throw new Error("Project file count exceeds limits")
+				throw new Error(guestFailureReasons.projectFileCountLimit)
 			}
 
 			// skip links, dependency trees and private environment files

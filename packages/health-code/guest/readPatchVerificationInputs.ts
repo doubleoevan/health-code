@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
 import { filesUnder, readText, workspaceDirectories } from "./readProjectFiles.ts"
 
 const testCasePagesDirectory = "/inspection-inventory"
@@ -23,7 +24,7 @@ export function readPatchVerificationInputs(
 	fileAndHookEntryOffset?: number,
 ): PatchVerificationInputsPage {
 	if (![testCaseOffset, fileAndHookEntryOffset ?? 0].every((value) => Number.isSafeInteger(value) && value >= 0)) {
-		throw new Error("Invalid patch verification page offset")
+		throw new Error(guestFailureReasons.invalidPageOffset)
 	}
 
 	// Only the first test case page includes repository-wide entries.
@@ -79,7 +80,7 @@ export function pageFileAndHookEntries(
 			// Count escaped UTF-8 bytes as they appear in the serialized response.
 			const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1
 			if (bytes > 512 * 1024) {
-				throw new Error("File or hook entry exceeds the page size limit")
+				throw new Error(guestFailureReasons.pageSizeLimit)
 			}
 
 			// Resume from the first entry excluded from this page.
@@ -104,7 +105,7 @@ const projectEvents = [...installEvents, "prepare", "prepublish", "prepack", "po
 export function readLifecycleHookSignatures(): string[] {
 	// reject installs whose lifecycle inventory cannot be enumerated
 	if ([".pnp.cjs", ".pnp.js", ".pnp.loader.mjs"].some((file) => existsSync(file))) {
-		throw new Error("Lifecycle inventory unavailable for Yarn Plug'n'Play")
+		throw new Error(guestFailureReasons.lifecycleInventoryUnavailable)
 	}
 	const hooks = new Set<string>()
 	const visited = new Set<string>()

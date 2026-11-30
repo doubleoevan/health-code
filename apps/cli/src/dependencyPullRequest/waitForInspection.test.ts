@@ -1,8 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 import { test } from "node:test"
+import { RequestTimeoutError } from "health-code"
 import {
 	createFakeRepositoryApi,
 	type FakeRepositoryApi,
@@ -124,9 +122,103 @@ test("no status within the time limit ends the wait the same way", async () => {
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
 	const result = await wait(api, { settings: { HEALTH_CODE_WAIT_MINUTES: "1" } })
 	assert.deepEqual([result.outcome, result.sleepCount], ["timed-out", 2])
+
+	// poll 20 times in the first 10 minutes, then every 2 minutes, for the default 270 minutes
+	const long = await wait(api)
+	assert.deepEqual([long.outcome, long.sleepCount], ["timed-out", 20 + 130])
 	assert.match(result.lines.at(-1) ?? "", /No inspection result arrived within the wait step's time limit/)
 	await assert.rejects(
 		wait(api, { settings: { HEALTH_CODE_WAIT_MINUTES: "1", HEALTH_CODE_REQUIRE_INSPECTION: "true" } }),
 		UserError,
+	)
+})
+
+test("the wait finds the status behind 100 other contexts", async () => {
+	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	const others = Array.from({ length: 100 }, (_, index) => ({
+		context: `ci-${index}`,
+		state: "success",
+		description: "",
+	}))
+	api.statuses.set(toHeadCommit(7), [...others, { context: "health-code", state: "failure", description: "" }])
+	const result = await wait(api)
+	assert.equal(result.outcome, "inspected")
+})
+
+test("a head with more statuses than the client reads stops the wait with the client's message", async () => {
+	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	const others = Array.from({ length: 1001 }, (_, index) => ({
+		context: `ci-${index}`,
+		state: "success",
+		description: "",
+	}))
+	api.statuses.set(toHeadCommit(7), others)
+	await assert.rejects(wait(api), (error) => error instanceof UserError && /more than 10 pages/.test(error.message))
+})
+
+// answer the first status polls with a GitHub status or a thrown error each, then with the fake's statuses
+function failStatusPolls(api: FakeRepositoryApi, failures: (number | Error)[]): { count: number } {
+	const request = api.request
+	const statusPolls = { count: 0 }
+	api.request = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+		// take the next failure for a status poll, and pass every other request through
+		const isStatusPoll = /\/commits\/[0-9a-f]+\/status/.test(String(input))
+		const failure = isStatusPoll ? failures[statusPolls.count++] : undefined
+		if (failure instanceof Error) {
+			throw failure
+		}
+
+		// answer a failure as GitHub would, with a JSON body and the status
+		return failure ? Response.json({ message: "failed" }, { status: failure }) : request(input, init)
+	}) as typeof fetch
+	return statusPolls
+}
+
+test("a poll whose GitHub answer times out counts as no status, and the wait goes on", async () => {
+	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	await setHeadStatus(api, "success")
+
+	// time out the first status poll as a header wait that ran out, then poll again and find the status
+	const statusPolls = failStatusPolls(api, [new RequestTimeoutError("headers")])
+	const result = await wait(api)
+	assert.deepEqual([result.outcome, result.sleepCount, statusPolls.count], ["inspected", 1, 2])
+})
+
+test("a dropped poll and a 5xx answer count as no status, and the wait goes on", async () => {
+	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	await setHeadStatus(api, "success")
+	const statusPolls = failStatusPolls(api, [new TypeError("fetch failed"), 500, 502, 503])
+	const result = await wait(api)
+	assert.deepEqual([result.outcome, result.sleepCount, statusPolls.count], ["inspected", 4, 5])
+
+	// keep polling a listing that only fails until the time limit
+	const failing = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	failStatusPolls(failing, [503, 503, 503])
+	const timedOut = await wait(failing, { settings: { HEALTH_CODE_WAIT_MINUTES: "1" } })
+	assert.deepEqual([timedOut.outcome, timedOut.sleepCount], ["timed-out", 2])
+})
+
+test("a status listing GitHub answers with 401, 403 or 404 stops the wait and names the status", async () => {
+	const messages = {
+		401: /^GitHub rejected the workflow's token with 401\./,
+		403: /^GitHub rejected the workflow's token with 403\./,
+		404: /^GitHub answered the status listing with 404\./,
+	}
+	for (const [status, message] of Object.entries(messages)) {
+		const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+		failStatusPolls(api, [Number(status)])
+		await assert.rejects(wait(api), (error) => error instanceof UserError && message.test(error.message))
+	}
+})
+
+test("a status listing GitHub answers with 429 or another 4xx stops the wait", async () => {
+	const limited = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	failStatusPolls(limited, [429])
+	await assert.rejects(wait(limited), (error) => error instanceof UserError && /request limit/.test(error.message))
+	const unprocessable = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
+	failStatusPolls(unprocessable, [422])
+	await assert.rejects(
+		wait(unprocessable),
+		(error) => error instanceof UserError && /status listing with 422\./.test(error.message),
 	)
 })

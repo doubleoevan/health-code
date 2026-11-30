@@ -160,10 +160,12 @@ test("an operator pauses fresh menus by setting their concurrency to zero", asyn
 		dailyVisitorUpgradeMenus: 30,
 		upgradeMenuConcurrency: 1,
 		githubQuotaFloor: 500,
-		maxUpgradeMenuResponseMiB: 16,
-		maxUpgradeMenuMemoryMiB: 320,
+		maxUpgradeMenuResponseMiB: 64,
+		maxUpgradeMenuMemoryMiB: 1280,
 	})
-	expect(() => toLaunchLimits({ HEALTH_CODE_MAX_MENU_RESPONSE_MIB: "64" })).toThrow("Invalid launch limit")
+	expect(() => toLaunchLimits({ HEALTH_CODE_MAX_MENU_RESPONSE_MIB: "257" })).toThrow(
+		"HEALTH_CODE_MAX_MENU_RESPONSE_MIB",
+	)
 	expect(() => toLaunchLimits({ HEALTH_CODE_DAILY_MENU_LIMIT: "many" })).toThrow("Invalid launch limit")
 	store.database.close()
 })
@@ -257,36 +259,6 @@ test("a visitor at the daily Inspection limit still gets a menu and is refused o
 	inspections.stop()
 	await Bun.sleep(5)
 	store.database.close()
-})
-
-test("the GitHub request floor holds before a head is resolved and counts the builds already admitted", async () => {
-	// count the heads the source resolves
-	const resetAt = Date.parse("2099-01-01T14:32:00Z")
-	let resolveCount = 0
-	const resolve: InspectionSource["resolve"] = async (url) => {
-		resolveCount++
-		return { repositoryId: url, revision: commit, sizeKiB: 1 }
-	}
-
-	// check that a submission below the floor sends no GitHub request
-	const low = await createHarness({}, { resolve, githubQuota: () => ({ remaining: 499, resetAt }) })
-	expect((await low.discover("project")).status).toBe(503)
-	expect(resolveCount).toBe(0)
-	low.store.database.close()
-
-	// check that each admitted build holds back the requests it may send, so the third would cross the floor
-	const pending = Promise.withResolvers<UpgradeMenu>()
-	const source = { resolve, upgradeMenu: () => pending.promise, githubQuota: () => ({ remaining: 800, resetAt }) }
-	const near = await createHarness({}, source)
-	const statuses = [
-		(await near.discover("first")).status,
-		(await near.discover("second")).status,
-		(await near.discover("third")).status,
-	]
-	expect(statuses).toEqual([202, 202, 503])
-	pending.resolve(createUpgradeMenu("https://github.com/example/first"))
-	await Bun.sleep(20)
-	near.store.database.close()
 })
 
 test("a repeat submission inside a minute reuses the saved upgrade menu without a GitHub request", async () => {

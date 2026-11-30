@@ -1,19 +1,28 @@
-import type { AgentRole, InspectionOptionsV2, ModelReply, ModelRole, ModelUsage, Pricing } from "../agentContracts.ts"
-import { bounded, checkOperation, type InspectionContext } from "../collectEvents.ts"
+import type {
+	AgentRole,
+	AttemptLimits,
+	InspectionOptionsV2,
+	ModelReply,
+	ModelRole,
+	ModelUsage,
+	Pricing,
+} from "../agentContracts.ts"
+import { bounded, checkOperation } from "../boundOperation.ts"
+import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
-
-import { callerModelCallTimeoutMs } from "./modelRequestSandbox.ts"
+import { builtInLimits, limitSettings } from "../limitSettings.ts"
+import { toLimit } from "../readLimitSettings.ts"
 
 import { type GenerationTelemetry, traceGeneration } from "./traceGeneration.ts"
 
-export const agentOutputTokens = 8192
+// reserve room for the protocol around each prompt: a 2,000 token framing allowance, counted as bytes
+export const requestOverheadBytes = 2000
 
-// reserve room for the protocol around each prompt
-export const requestOverheadBytes = 512
-const defaults = {
-	repair: { maxTurns: 40, maxDurationMs: 1_200_000, maxCostUsd: 4 },
-	featureAdoption: { maxTurns: 25, maxDurationMs: 600_000, maxCostUsd: 2 },
-}
+// the turn limit of each role, and the settings that hold its time and cost
+const roleLimits = {
+	repair: { maxTurns: limitSettings.repairTurns.defaultValue, time: "repairTime", cost: "repairCost" },
+	featureAdoption: { maxTurns: limitSettings.adoptionTurns.defaultValue, time: "adoptionTime", cost: "adoptionCost" },
+} as const
 
 export function cap(value: number | undefined, maximum: number): number {
 	// reject non-finite and negative model limits
@@ -23,14 +32,14 @@ export function cap(value: number | undefined, maximum: number): number {
 	return Math.min(value ?? maximum, maximum)
 }
 
-// clamp each role's requested limits to its default ceilings
-export function agentLimits(role: AgentRole, limits: InspectionOptionsV2["limits"]): typeof defaults.repair {
+// read each role's requested limits, or their defaults, under their limit ceilings
+export function agentLimits(role: AgentRole, limits: InspectionOptionsV2["limits"]): AttemptLimits {
 	const overrides = limits?.agent?.[role]
-	const ceiling = defaults[role]
+	const { maxTurns, time, cost } = roleLimits[role]
 	return {
-		maxTurns: Math.floor(cap(overrides?.maxTurns, ceiling.maxTurns)),
-		maxCostUsd: cap(overrides?.maxCostUsd, ceiling.maxCostUsd),
-		maxDurationMs: cap(overrides?.maxDurationMs, ceiling.maxDurationMs),
+		maxTurns: Math.floor(cap(overrides?.maxTurns, maxTurns)),
+		maxCostUsd: toLimit(cost, overrides?.maxCostUsd),
+		maxDurationMs: toLimit(time, overrides?.maxDurationMs),
 	}
 }
 
@@ -41,7 +50,7 @@ export function attemptBudget(role: AgentRole, limits: InspectionOptionsV2["limi
 }
 
 type AttemptBudget = { turns: number; remainingMicros: number; end: number }
-export type Ledger = { remainingMicros: number; end: number; usage: ModelUsage[] }
+export type Ledger = { remainingMicros: number; end: number; usage: ModelUsage[]; onUsage?: () => void }
 
 // describe a priced request and its applicable budgets
 type Request = {
@@ -72,7 +81,8 @@ export async function paidRequest(request: Request): Promise<string> {
 	const reserve = reserveCost(request)
 	const started = Date.now()
 	const duration =
-		Math.min(ledger.end, attempt?.end ?? Infinity, attempt ? Infinity : started + callerModelCallTimeoutMs) - started
+		Math.min(ledger.end, attempt?.end ?? Infinity, attempt ? Infinity : started + builtInLimits.hostModelCallMs) -
+		started
 
 	// require sufficient time, money and turns before dispatch
 	if (
@@ -103,6 +113,7 @@ export async function paidRequest(request: Request): Promise<string> {
 		reservedUsd: reserve / 1e6,
 	}
 	ledger.usage.push(receipt)
+	reportUsage(ledger)
 	try {
 		const reply = await dispatchRequest(request, duration)
 		settle({ request, reply, reserve, receipt })
@@ -113,6 +124,16 @@ export async function paidRequest(request: Request): Promise<string> {
 		throw error
 	} finally {
 		receipt.durationMs = Date.now() - started
+		reportUsage(ledger)
+	}
+}
+
+// tell the caller what the Inspection has spent and reserved. a failing callback leaves the Inspection running
+function reportUsage(ledger: Ledger): void {
+	try {
+		ledger.onUsage?.()
+	} catch {
+		// keep inspecting without the caller's record
 	}
 }
 
@@ -222,13 +243,16 @@ export function reserveCost(request: Pick<Request, "pricing" | "prompt" | "toolB
 		throw new InspectionError("pricing", "Missing route price bounds")
 	}
 
-	// Reserve the caller's bound for the entire encoded request, including protocol overhead.
-	// reject prompts that exceed the configured input ceiling
-	if (Buffer.byteLength(request.prompt) + requestOverheadBytes + (request.toolBytes ?? 0) > pricing.maxInputTokens) {
+	// bound the request's tokens by its UTF-8 bytes. every token is at least one byte
+	// reject a request past the role's bound
+	const inputBound = Buffer.byteLength(request.prompt) + requestOverheadBytes + (request.toolBytes ?? 0)
+	if (inputBound > pricing.maxInputTokens) {
 		throw new InspectionError("input-limit", "Model input exceeds the route bound")
 	}
+
+	// price the bound input, the output and the fixed charge in microdollars
 	return Math.ceil(
-		pricing.maxInputTokens * pricing.inputUsdPerMillion +
+		inputBound * pricing.inputUsdPerMillion +
 			request.output * pricing.outputUsdPerMillion +
 			(pricing.fixedUsd ?? 0) * 1e6,
 	)

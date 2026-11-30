@@ -12,14 +12,14 @@ import { probeModelRequestSandbox } from "./probeModelRequestSandbox.ts"
 
 const route = configureModels(modelSettings).releaseSummary
 test("personal recovery protects live owners and ignores unrecorded or malformed names", async () => {
-	// Isolate the owner journal under a fresh private directory.
+	// Isolate the ownership records under a fresh private directory.
 	const folder = await mkdtemp(join(tmpdir(), "relay-owners-"))
 	const fake = createFakeSandboxProvider({ commit: "", commands: [] })
 	const modelRequestSandbox = recordOwnership(fake.modelRequestSandbox, folder)
 	const name = `health-code-${randomUUID()}-relay`
 	const deadName = `health-code-${randomUUID()}-relay`
 
-	// A live owner keeps its journal entry until acknowledged deletion.
+	// A live owner keeps its ownership record until acknowledged deletion.
 	const operation = { timeoutMs: 30000 }
 	try {
 		await modelRequestSandbox.open(name, route, operation)
@@ -44,7 +44,7 @@ test("personal recovery protects live owners and ignores unrecorded or malformed
 	}
 })
 
-test("setup sends a single one-token probe and withholds success until deletion", async () => {
+test("setup sends a single one-token probe and reports success only after deletion", async () => {
 	const accepted = { modelId: "fixture", text: "K", inputTokens: 4, outputTokens: 1 }
 	for (const fail of [undefined, "open", "send", "close"] as const) {
 		const fake = createFakeSandboxProvider({

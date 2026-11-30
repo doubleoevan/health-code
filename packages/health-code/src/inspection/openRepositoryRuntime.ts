@@ -1,5 +1,6 @@
-import { defaultMaxCostUsd, type InspectionContext } from "../collectEvents.ts"
+import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError, type InspectionReport, type Sandbox } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { registryHosts } from "../sandbox/networkPolicy.ts"
 import type { ModelInspection } from "./inspectModels.ts"
 
@@ -53,7 +54,10 @@ export class RepositoryRuntime {
 			throw new InspectionError("repository-unavailable", "Unable to verify inspected repository")
 		}
 		await context.step("setup", "Lock network to registries", (config) =>
-			provider.setNetworkPolicy(sandbox, registryHosts, { ...config, timeoutMs: Math.min(10000, config.timeoutMs) }),
+			provider.setNetworkPolicy(sandbox, registryHosts, {
+				...config,
+				timeoutMs: Math.min(builtInLimits.controlCallMs, config.timeoutMs),
+			}),
 		)
 		await context.emit({ type: "sandbox.event", sandboxId: sandbox.id, action: "network-locked" })
 
@@ -83,7 +87,7 @@ export class RepositoryRuntime {
 
 		// Include the first allocation even for inspections without model roles.
 		const spent = provider.estimateMaxCost(Date.now() - context.started)
-		const budget = context.options.limits?.maxCostUsd ?? defaultMaxCostUsd
+		const budget = context.maxCostUsd
 		if (remaining <= context.cleanupMs || !Number.isFinite(quote) || quote < 0 || !(spent + quote <= budget)) {
 			return false
 		}

@@ -9,6 +9,7 @@ import type {
 	Sandbox,
 	UpgradeReport,
 } from "./contracts.ts"
+import type { LimitReached } from "./limitReached.ts"
 
 export type AgentRole = "repair" | "featureAdoption"
 export const agentRoleLabels = { repair: "Repair", featureAdoption: "Feature adoption" } as const
@@ -41,7 +42,7 @@ export type InspectionModels = {
 }
 
 // bound each role by turns, duration and cost
-type AttemptLimits = { maxTurns: number; maxDurationMs: number; maxCostUsd: number }
+export type AttemptLimits = { maxTurns: number; maxDurationMs: number; maxCostUsd: number }
 export type InspectionOptionsV2 = Omit<InspectionOptions, "models" | "onEvent" | "limits"> & {
 	// Read previously verified results for the inspected repository from the caller's cache.
 	reuseUpgrade?: (
@@ -60,6 +61,9 @@ export type InspectionOptionsV2 = Omit<InspectionOptions, "models" | "onEvent" |
 
 	// deliver events using the version two envelope
 	onEvent?: (event: InspectionEventV2) => void | Promise<void>
+
+	// receive what the Inspection has spent after each settled model call. a caller that is killed keeps the last one
+	onUsage?: (usage: import("./models/modelRequestSandbox.ts").RuntimeUsage) => void
 }
 
 type CompatibleAgentLimits = Partial<AttemptLimits> & { maxIterations?: number }
@@ -151,6 +155,7 @@ export type CodeFeatureMatch = {
 
 	// track whether the proposed match produced a patch
 	disposition: string
+	limitReached?: LimitReached
 	patchId?: string
 }
 
@@ -158,6 +163,9 @@ export type PatchVerification = Baseline & {
 	installation: Observation
 	testNetwork: Observation
 	addedCases: { file: string; name: string }[]
+
+	// the cases that failed the first Final patch check run and passed its rerun
+	unconfirmedCases?: { file: string; name: string }[]
 }
 
 // bind tested changes to their base and verified tip
@@ -205,7 +213,7 @@ export type UpgradeReportV2 = UpgradeReport & {
 		from?: Record<string, string>
 	}[]
 	patches: Patch[]
-	diagnosis?: { breakingChange: string; actions: string[]; stopReason: string }
+	diagnosis?: { breakingChange: string; actions: string[]; stopReason: string; limitReached?: LimitReached }
 	attemptDurationMs?: Partial<Record<AgentRole, number>>
 	modelUsage: ModelUsage[]
 }

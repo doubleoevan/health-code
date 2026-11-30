@@ -164,22 +164,22 @@ The site SHALL reuse a conclusive report for the same public repository, commit,
 
 ### Requirement: Enforce anonymous quotas and aggregate Inspection spend
 
-The site SHALL enforce the approved challenge, daily visitor allowance, concurrency and aggregate daily model plus sandbox cost before allocating paid work. Admission SHALL reserve bounded exposure atomically and settle it once from available evidence. Partial, interrupted and cross-midnight Inspections SHALL remain accounted for. The UTC daily budget SHALL default to $10 including model and sandbox spend.
+The site SHALL enforce the approved challenge, daily visitor allowance, concurrency and aggregate daily model plus sandbox cost before allocating paid work. Admission SHALL reserve bounded exposure atomically and settle it once from available evidence. Partial, interrupted, stopped and cross-midnight Inspections SHALL remain accounted for at the spend they measured. The UTC daily cost budget SHALL default to $50 including model and sandbox spend, as a setting the operator can raise up to its limit ceiling.
 
 #### Scenario: Launch admission defaults
 
 - **WHEN** the site uses its launch settings
-- **THEN** each visitor can start ten new Inspections per UTC day, at most two Inspections execute concurrently, and each eligible repository is at most 100 MiB with up to two upgrades
+- **THEN** each visitor can start ten new Inspections per UTC day, at most two Inspections execute concurrently, and each eligible repository is at most 1 GiB with up to two upgrades
 
 #### Scenario: Attempt and Inspection ceilings
 
 - **WHEN** a hosted Inspection starts with the approved settings
-- **THEN** its effective repair, feature adoption and total ceilings are $2, $1 and $5, and cumulative attempt and sandbox exposure fits within the total
+- **THEN** its effective repair, feature adoption and total ceilings are $10, $5 and $25, its time limit is at least 2 hours, sized from the Baseline, and cumulative attempt and sandbox exposure fits within the total
 
 #### Scenario: Concurrent final budget claims
 
 - **WHEN** two distinct eligible requests compete for the last available budget
-- **THEN** only work that fits receives a reservation and queue entry, and a refused visitor sees the reset and personally funded CI option
+- **THEN** only work that fits receives a reservation and queue entry, and a rejected visitor sees the reset and personally funded CI option
 
 #### Scenario: Visitor allowance is exhausted
 
@@ -189,11 +189,11 @@ The site SHALL enforce the approved challenge, daily visitor allowance, concurre
 #### Scenario: Missing cost on failure
 
 - **WHEN** a worker exits before recording all measured costs
-- **THEN** its outstanding exposure remains charged conservatively until reconciled, independently of a restart or UTC date change
+- **THEN** its exposure is settled at the sandbox time and model usage its events recorded, and stays charged at the full reservation only when no measurement was recorded, independently of a restart or UTC date change
 
 ### Requirement: Periodically remove overdue orphaned runtimes
 
-The hosted deployment SHALL periodically reconcile all its runtime inventory pages and delete its orphaned runtimes older than the maximum Inspection lifetime and cleanup allowance. It SHALL preserve valid live leases and unrelated deployments and retry failed deletions.
+The hosted deployment SHALL periodically reconcile all its runtime inventory pages and delete its orphaned runtimes older than the maximum Inspection lifetime and cleanup reserve. It SHALL preserve valid live leases and unrelated deployments and retry failed deletions.
 
 #### Scenario: A worker disappears between startup sweeps
 
@@ -320,3 +320,44 @@ When a menu returns an unreadable reason, the page SHALL show the reason and off
 
 - **WHEN** the visitor accepts the sandbox listing
 - **THEN** the site applies the challenge, the allowance and the spend reservation, and shows Sandbox Events as it does today
+
+### Requirement: Shut down without losing measured spend
+
+On SIGTERM or SIGINT the site SHALL stop admitting work, stop every running Inspection through the existing stop path, wait for each to settle at its measured cost within the host's grace period, record each as interrupted with the restart message, and then exit. Startup recovery SHALL keep a settlement written during shutdown.
+
+#### Scenario: A deploy during an Inspection
+
+- **WHEN** the host sends SIGTERM while an Inspection has spent $1.20
+- **THEN** the Inspection is interrupted, its admission settles at $1.20, its sandboxes are deleted and the next start does not settle it again at its full reservation
+
+### Requirement: Read GitHub with the site's token and conditional requests
+
+Every GitHub request the site sends SHALL carry the site's token, and repeated reads of a repository record or a branch head SHALL use conditional requests. A rate-limit error on any path SHALL tell the visitor when the limit lifts.
+
+#### Scenario: A repeated head lookup
+
+- **WHEN** a visitor submits a repository whose head the site read a minute ago
+- **THEN** the site sends a conditional request and a 304 answer reuses the saved head
+
+#### Scenario: The paid path is rate limited
+
+- **WHEN** GitHub rate-limits the repository check before a paid Inspection
+- **THEN** the visitor sees the time in UTC when the limit lifts
+
+### Requirement: Give each upgrade menu build an upgrade menu request budget
+
+Before a fresh upgrade menu build, the site SHALL check the token's remaining GitHub requests and give the build an upgrade menu request budget: a quarter of the requests left above the floor, less what admitted builds can still send, and at most 1,010. A build whose budget would be under 25 SHALL wait. A build that reaches its budget SHALL stop with a message naming the budget and free its cache entry. One repository SHALL NOT pause menus for everyone.
+
+#### Scenario: An untrusted monorepo
+
+- **WHEN** six visitors build menus for one 1,000-workspace repository at once
+- **THEN** each build stays within its share, the token keeps more than 1,000 requests and a later menu for a small repository completes
+
+### Requirement: Keep a large Patch out of the site's memory
+
+The site SHALL check a Patch's size before encoding it. It SHALL leave a Patch past 64 MiB unpublished, with any Patch that requires it, and show the reason on its upgrade card. It SHALL write a Patch past 1 MiB once to a file named by its SHA-256 and stream downloads from that file.
+
+#### Scenario: A 5 MiB Patch
+
+- **WHEN** a visitor downloads a 5 MiB tested Patch
+- **THEN** the site streams it from its file, and the bytes match the recorded digest

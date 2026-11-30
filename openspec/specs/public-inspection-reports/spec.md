@@ -65,7 +65,7 @@ The site SHALL publish tested Patches for public Repositories when GitHub detect
 #### Scenario: Live output from a licensed repository
 
 - **WHEN** an inspection starts at a known commit and GitHub detects an OSI-approved license there
-- **THEN** the live log offers raw command output before the report completes. Output stays withheld otherwise. The completed report keeps that license and looks it up again only when it was not verified at the start.
+- **THEN** the live log offers raw command output before the report completes. Output stays hidden otherwise. The completed report keeps that license and looks it up again only when it was not verified at the start.
 
 #### Scenario: Failed inspection of a licensed repository
 
@@ -98,9 +98,28 @@ The saved Inspection Report SHALL record effective model prompt names and versio
 
 ### Requirement: Offer a useful next step at the daily limit
 
-The public home and admission response SHALL explain when new paid Inspections are paused for the daily budget, show the UTC reset and link to the personally funded CI setup. The existing report and Patch URLs SHALL remain available.
+The public home and admission response SHALL explain when new paid Inspections are paused for the daily cost budget, show the UTC reset and link to the personally funded CI setup. The existing report and Patch URLs SHALL remain available.
 
 #### Scenario: Share a report during a pause
 
 - **WHEN** a visitor opens a shared report while daily paid admission is paused
 - **THEN** the report, its evidence, the Patch handoff and the CI setup destination remain accessible
+
+### Requirement: Keep failed command output behind the license rule
+
+A stop reason, a project detection reason, an upgrade menu issue and a troubleshooting prompt SHALL hold only fixed copy. The output of a failed command from the Guest inside the sandbox SHALL reach the Inspection Report only as a log detail, which the public page shows under the same license rule as other raw output. The names of failing tests SHALL follow the same rule: a repository with no verified open source license shows their counts and hides their names.
+
+#### Scenario: Detection fails on an unlicensed repository
+
+- **WHEN** project detection fails on a repository with no recognized license and its error output quotes the repository's `package.json`
+- **THEN** the public page shows the fixed detection reason and the stop reason, and neither the page nor its data holds the quoted text
+
+#### Scenario: Detection fails on a licensed repository
+
+- **WHEN** the same failure happens on a repository whose license allows it
+- **THEN** the reasons are the same fixed copy and the log shows the command's bounded, redacted output
+
+#### Scenario: A known reason
+
+- **WHEN** the Guest reports one of its fixed detection reasons, such as an unsupported lockfile
+- **THEN** the report shows that reason as before

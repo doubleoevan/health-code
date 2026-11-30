@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { bounded } from "./boundOperation.ts"
 import {
+	type Baseline,
 	type EventPayload,
 	InspectionError,
 	type InspectionEvent,
@@ -9,141 +11,69 @@ import {
 	type Stage,
 	type WithSandboxProvider,
 } from "./contracts.ts"
+import { type LimitReached, toLimitReached, toLimitReachedText } from "./limitReached.ts"
+import { builtInLimits } from "./limitSettings.ts"
+import { toInspectionWindow, toLimit } from "./readLimitSettings.ts"
 import { InspectionPrompts } from "./readPrompt.ts"
-import { redactSecretsIn } from "./redactSecrets.ts"
+import {
+	type CheckStage,
+	checkStageNames,
+	toAffordable,
+	toBaselineSizedLimit,
+	toBaselineTimes,
+} from "./sizeFromBaseline.ts"
+import { type StepStatus, toEventDeliveryError, toInspectionEvent, trackStep } from "./trackStep.ts"
 
-export const defaultMaxCostUsd = 0.25
-const defaultDurationMs = 1800000
-
-// the time each stage gets when the caller sets none
-export const defaultStageTimeouts = {
-	setup: 300000,
-	detect: 60000,
-	registry: 180000,
-	install: 600000,
-	typecheck: 120000,
-	tests: 600000,
-}
-export type StepStatus = "passed" | "failed" | "untested"
+// the stages that each read a time limit
+const stages: Stage[] = ["setup", "detect", "registry", "install", "typecheck", "tests"]
 
 // the check stages whose own time limit ends the step without ending the inspection
-const checkStages: ReadonlySet<Stage> = new Set(["install", "typecheck", "tests"])
+const checkStages: ReadonlySet<Stage> = new Set(checkStageNames)
 
 /**
  * Reports a check step that reached its own time limit before the inspection's.
  */
 export class CheckTimeoutError extends InspectionError {
+	readonly limitReached: LimitReached
 	constructor(
 		readonly stage: Stage,
 		readonly limitMs: number,
 	) {
-		super("check-timeout", `The ${stage} step reached its ${toLimitText(limitMs)} limit.`)
+		const limitReached = toLimitReached({ limit: stage as CheckStage, value: limitMs, ranMs: limitMs })
+		super("check-timeout", toLimitReachedText(limitReached))
+		this.limitReached = limitReached
 		this.name = "CheckTimeoutError"
 	}
 }
 
-// name a limit in whole minutes when it has no leftover seconds
-function toLimitText(limitMs: number): string {
-	const seconds = Math.round(limitMs / 1000)
-	return seconds > 0 && seconds % 60 === 0 ? `${seconds / 60}-minute` : `${seconds}-second`
+/**
+ * Reports an Agent Attempt that ended before a check: the attempt had less time left than the same Baseline step took.
+ */
+export class AttemptTimeoutError extends InspectionError {
+	constructor() {
+		super("deadline", "Inspection interrupted")
+		this.name = "AttemptTimeoutError"
+	}
 }
 
-type TrackStepOptions<T> = {
-	emit: (payload: EventPayload) => Promise<void>
-	stepId: string
+// read each stage's limit, or its default, under the stage's limit ceiling
+function toStageTimeouts(timeouts: Partial<Record<Stage, number>> = {}): Record<Stage, number> {
+	return Object.fromEntries(stages.map((stage) => [stage, toLimit(stage, timeouts[stage])])) as Record<Stage, number>
+}
+
+/**
+ * Returns the cleanup reserve: the teardown time kept for each possibly allocated runtime.
+ */
+export function toCleanupReserve(durationMs: number): number {
+	return Math.min(builtInLimits.teardownMs, Math.max(1, Math.floor(durationMs / 4)))
+}
+
+type GroupOptions<T> = {
+	stage: Stage
 	label: string
-	work: (stepId: string) => Promise<T>
-	toStatus?: (value: T) => StepStatus
-}
-
-export function checkOperation(signal?: AbortSignal): void {
-	if (signal?.aborted) {
-		throw new InspectionError("deadline", "Inspection interrupted")
-	}
-}
-
-/**
- * Bounds promises even when a callback or transport ignores cancellation.
- */
-export async function bounded<T>(
-	work: (signal: AbortSignal) => Promise<T>,
-	options: Operation,
-	toTimeoutError: () => InspectionError = () => new InspectionError("deadline", "Inspection interrupted"),
-): Promise<T> {
-	// combine the command deadline with caller cancellation
-	const timeout = AbortSignal.timeout(Math.max(1, Math.min(2147483647, Math.floor(options.timeoutMs))))
-	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
-	const reason = (): InspectionError =>
-		options.signal?.aborted ? new InspectionError("cancelled", "Inspection interrupted") : toTimeoutError()
-	if (signal.aborted || options.timeoutMs <= 0) {
-		throw reason()
-	}
-
-	// arrange for cancellation to reject pending work
-	let rejectAbort: () => void = () => {}
-	const interrupted = new Promise<never>((_, reject) => {
-		rejectAbort = () => reject(reason())
-		signal.addEventListener("abort", rejectAbort, { once: true })
-	})
-	try {
-		// race execution with the deadline and remove the listener afterward
-		return await Promise.race([work(signal), interrupted])
-	} finally {
-		signal.removeEventListener("abort", rejectAbort)
-	}
-}
-
-/**
- * Builds a redacted Inspection Event from a payload and its place in the timeline.
- */
-export function toInspectionEvent(
-	payload: EventPayload,
-	{ inspectionId, sequence, upgradeId }: { inspectionId: string; sequence: number; upgradeId?: string },
-): InspectionEvent {
-	return redactSecretsIn<InspectionEvent>({
-		...payload,
-		version: 1,
-		inspectionId,
-		sequence,
-		timestamp: new Date().toISOString(),
-		...(upgradeId ? { upgradeId } : {}),
-	})
-}
-
-/**
- * Builds the error for an event callback that failed.
- */
-export function toEventDeliveryError(): InspectionError {
-	return new InspectionError("event-delivery", "Inspection event callback failed")
-}
-
-/**
- * Emits a step's started event, performs its work and emits the finished event with its status.
- */
-export async function trackStep<T>({ emit, stepId, label, work, toStatus }: TrackStepOptions<T>): Promise<T> {
-	// bind the completion event to this step's start
-	const start = Date.now()
-	const finish = (status: StepStatus): Promise<void> =>
-		emit({ type: "step.finished", stepId, status, summary: label, durationMs: Date.now() - start })
-	let value: T
-	try {
-		// emit the start before executing the step
-		await emit({ type: "step.started", stepId, label })
-		value = await work(stepId)
-	} catch (error) {
-		// keep the work error when its failure event also cannot be delivered
-		await finish("failed").catch(() => undefined)
-		throw error
-	}
-	await finish(toStatus?.(value) ?? "passed")
-	return value
-}
-
-/**
- * Reserves teardown time for each possibly allocated runtime.
- */
-export function cleanupAllowance(durationMs: number): number {
-	return Math.min(60000, Math.max(1, Math.floor(durationMs / 4)))
+	work: () => Promise<T>
+	// the group's own window, by default the stage's remaining time
+	windowMs?: number
 }
 
 export class InspectionContext {
@@ -152,16 +82,29 @@ export class InspectionContext {
 	readonly prompts: InspectionPrompts
 	readonly started = Date.now()
 	readonly cleanupMs: number
-	readonly end: number
+	end: number
 	readonly maximum: number
 
-	// track nested deadlines and delivery failures
+	// the stage time limits, the Inspection's cost limit, the Patch size limit and each workspace report's limit
 	private readonly timeouts: Record<Stage, number>
+	readonly maxCostUsd: number
+	readonly maxPatchBytes: number
+	readonly maxWorkspaceReportBytes: number
+
+	// the most the Baseline may grow the window to, unless the caller set the Inspection's time
+	readonly sizedCeilingMs?: number
+	private readonly hasCleanupReserve: boolean
+
+	// the delivery failure, the open patch group, detection and setup windows and the running attempt's start and end
 	private deliveryFailed = false
 	private groupEnd?: number
 	private detectionEnd?: number
 	private setupStarted = this.started
 	attemptEnd?: number
+	attemptStarted?: number
+
+	// how long each Baseline check took. a check inside an attempt needs that long left before it starts
+	private baselineCheckMs: Partial<Record<CheckStage, number>> = {}
 
 	// retain teardown and upgrade state for event delivery
 	cleaningUp = false
@@ -170,45 +113,100 @@ export class InspectionContext {
 	constructor(
 		readonly options: InspectionOptions & WithSandboxProvider,
 		private readonly observe?: (event: InspectionEvent) => () => Promise<void>,
-		reserveCleanupGrace = false,
+		{ hasCleanupReserve = false, hasModels = false }: { hasCleanupReserve?: boolean; hasModels?: boolean } = {},
 	) {
+		this.hasCleanupReserve = hasCleanupReserve
 		this.prompts = new InspectionPrompts(options.prompts)
-		const limits = options.limits ?? {}
-		const duration = limits.maxDurationMs ?? defaultDurationMs
-		const cost = limits.maxCostUsd ?? defaultMaxCostUsd
-		this.maximum = limits.maxUpgrades ?? 6
-		this.timeouts = { ...defaultStageTimeouts, ...limits.timeouts }
 
-		// validate numeric limits before admitting work
-		if (
-			!Number.isSafeInteger(this.maximum) ||
-			this.maximum < 0 ||
-			![duration, cost, ...Object.values(this.timeouts)].every((value) => Number.isFinite(value) && value >= 0) ||
-			duration > 2147483647
-		) {
+		// read the window and the most the Baseline may grow it to
+		const limits = options.limits ?? {}
+		const window = toInspectionWindow(limits, hasModels)
+		const duration = window.durationMs
+		this.sizedCeilingMs = window.sizedCeilingMs
+
+		// read the cost, the upgrade count, the Patch and workspace report sizes and each stage's limit
+		this.maxCostUsd = toLimit(hasModels ? "inspectionCost" : "inspectionCostWithoutModels", limits.maxCostUsd)
+		this.maximum = limits.maxUpgrades ?? 6
+		this.maxPatchBytes = toLimit("patchSize", limits.maxPatchBytes)
+		this.maxWorkspaceReportBytes = toLimit("workspaceReportSize", limits.maxWorkspaceReportBytes)
+		this.timeouts = toStageTimeouts(limits.timeouts)
+
+		// validate the upgrade count before admitting work
+		if (!Number.isSafeInteger(this.maximum) || this.maximum < 0) {
 			throw new InspectionError("invalid-limits", "Invalid inspection limits")
 		}
 
-		// Reserve teardown time before admitting any paid work.
-		const budgetMicros = Math.floor(cost * 1000000)
-		let low = 0
-		let high = Math.floor(duration)
-		while (low < high) {
-			// search for the longest duration affordable within the sandbox budget
-			const middle = Math.ceil((low + high) / 2)
-			const estimate = options.sandboxProvider.estimateMaxCost(
-				middle + (reserveCleanupGrace ? cleanupAllowance(middle) : 0),
-			)
-			if (Number.isFinite(estimate) && estimate >= 0 && Math.ceil(estimate * 1000000) <= budgetMicros) {
-				low = middle
-			} else {
-				high = middle - 1
+		// reserve a portion of the longest affordable window for cleanup
+		const affordableMs = toAffordable({
+			low: 0,
+			high: Math.floor(duration),
+			canAfford: (durationMs) => this.affords(durationMs),
+		})
+		this.cleanupMs = toCleanupReserve(affordableMs)
+		this.end = this.started + affordableMs
+	}
+
+	// whether the sandbox budget pays for a window of this length, with teardown time when it is reserved
+	private affords(durationMs: number): boolean {
+		const cleanupReserveMs = this.hasCleanupReserve ? toCleanupReserve(durationMs) : 0
+		const estimate = this.options.sandboxProvider.estimateMaxCost(durationMs + cleanupReserveMs)
+		const budgetMicros = Math.floor(this.maxCostUsd * 1000000)
+		return Number.isFinite(estimate) && estimate >= 0 && Math.ceil(estimate * 1000000) <= budgetMicros
+	}
+
+	/**
+	 * Sizes each later check from the Baseline unless the caller set its limit, and returns the end the Baseline asks
+	 * for: the larger of the window and eight times the Baseline's total, under the sized ceiling.
+	 */
+	finishBaseline(baseline: Baseline): number {
+		const { longestMs, totalMs } = toBaselineTimes(baseline)
+		this.baselineCheckMs = longestMs
+		for (const [stage, measuredMs] of Object.entries(longestMs) as [CheckStage, number][]) {
+			if (this.options.limits?.timeouts?.[stage] === undefined) {
+				this.timeouts[stage] = toBaselineSizedLimit(stage, measuredMs)
 			}
 		}
 
-		// reserve a portion of the affordable window for cleanup
-		this.cleanupMs = cleanupAllowance(low)
-		this.end = this.started + low
+		// keep a caller's own Inspection time unscaled
+		if (this.sizedCeilingMs === undefined) {
+			return this.end
+		}
+		const sizedEnd = Math.max(this.end, this.started + builtInLimits.inspectionScale * totalMs)
+		return Math.min(this.started + this.sizedCeilingMs, sizedEnd)
+	}
+
+	/**
+	 * Grows the Inspection's end toward `targetEnd` as far as `canAfford` accepts, by default as far as the sandbox
+	 * budget pays.
+	 */
+	growWindow(targetEnd: number, canAfford = (end: number): boolean => this.affords(end - this.started)): void {
+		this.end = toAffordable({ low: this.end, high: Math.max(this.end, Math.floor(targetEnd)), canAfford })
+	}
+
+	// the limit a stage's next step gets
+	stageLimitMs(stage: Stage): number {
+		return this.timeouts[stage]
+	}
+
+	// one run of the Final patch check: the sized install with its observer, the sized typecheck and one sized test run
+	finalCheckRunMs(): number {
+		return this.timeouts.install + builtInLimits.observerMs + this.timeouts.typecheck + this.timeouts.tests
+	}
+
+	// the Final patch check's own window: two runs, so a new failure gets its rerun
+	finalCheckWindowMs(): number {
+		return 2 * this.finalCheckRunMs()
+	}
+
+	// keep at least `windowMs` from now in the open group, inside the inspection's own window
+	extendGroup(windowMs: number): void {
+		if (this.groupEnd === undefined) {
+			return
+		}
+
+		// move the end later, never earlier
+		const extendedEnd = Date.now() + Math.min(windowMs, this.end - Date.now() - this.cleanupMs)
+		this.groupEnd = Math.max(this.groupEnd, extendedEnd)
 	}
 	cleanupWindow(): number {
 		const remaining = this.end - Date.now()
@@ -232,17 +230,18 @@ export class InspectionContext {
 				this.timeouts[stage],
 				stage === "detect" ? (this.detectionEnd ?? this.end) - Date.now() : Infinity,
 				stage === "setup" && !this.setupComplete ? this.setupStarted + this.timeouts.setup - Date.now() : Infinity,
-				this.remainingInspectionMs(),
+				this.remainingInspectionMs(checkStages.has(stage)),
 			),
 			signal: this.options.signal,
 		}
 	}
 
-	// the milliseconds left before the patch group, the attempt or the inspection ends
-	private remainingInspectionMs(): number {
+	// the milliseconds left before the patch group, the attempt or the inspection ends. a check keeps its Baseline-sized limit
+	// inside an attempt. the attempt ends after the check when its own time is gone
+	private remainingInspectionMs(isCheck = false): number {
 		return Math.min(
 			(this.groupEnd ?? Infinity) - Date.now(),
-			(this.attemptEnd ?? this.end) - Date.now(),
+			(isCheck ? this.end : (this.attemptEnd ?? this.end)) - Date.now(),
 			this.end - Date.now() - this.cleanupMs,
 		)
 	}
@@ -281,7 +280,7 @@ export class InspectionContext {
 		try {
 			const remaining = this.end - Date.now() - (this.cleaningUp ? 0 : this.cleanupMs)
 			await bounded(async () => callback(), {
-				timeoutMs: Math.min(10000, remaining),
+				timeoutMs: Math.min(builtInLimits.eventDeliveryMs, remaining),
 				signal: this.cleaningUp ? undefined : this.options.signal,
 			})
 		} catch (error) {
@@ -297,10 +296,10 @@ export class InspectionContext {
 	/**
 	 * Applies a shared deadline to a group of inspection operations.
 	 */
-	async group<T>(stage: Stage, label: string, work: () => Promise<T>): Promise<T> {
+	async group<T>({ stage, label, work, windowMs = this.operation(stage).timeoutMs }: GroupOptions<T>): Promise<T> {
 		// restrict nested work to the enclosing group's deadline
-		const previous = this.groupEnd
-		this.groupEnd = Date.now() + this.operation(stage).timeoutMs
+		const enclosingGroupEnd = this.groupEnd
+		this.groupEnd = Date.now() + Math.min(windowMs, this.remainingInspectionMs())
 		try {
 			return await this.track(label, async () => {
 				const result = await work()
@@ -314,7 +313,7 @@ export class InspectionContext {
 			})
 		} finally {
 			// restore the enclosing deadline when the group exits
-			this.groupEnd = previous
+			this.groupEnd = enclosingGroupEnd
 		}
 	}
 
@@ -326,13 +325,18 @@ export class InspectionContext {
 		status?: (value: T) => StepStatus,
 		onCheckTimeout?: (error: CheckTimeoutError) => T,
 	): Promise<T> {
+		// end the attempt before a check its remaining time cannot hold
+		const attemptRemainingMs = (this.attemptEnd ?? Infinity) - Date.now()
+		if (checkStages.has(stage) && attemptRemainingMs < Math.max(1, this.baselineCheckMs[stage as CheckStage] ?? 0)) {
+			throw new AttemptTimeoutError()
+		}
 		return this.track(
 			label,
 			async (stepId) => {
 				// name the check's own limit when it ends before the inspection window
 				const operation = this.operation(stage)
 				const limitMs = this.timeouts[stage]
-				const isCheckLimited = checkStages.has(stage) && limitMs < this.remainingInspectionMs()
+				const isCheckLimited = checkStages.has(stage) && limitMs < this.remainingInspectionMs(true)
 				const toTimeoutError = isCheckLimited ? () => new CheckTimeoutError(stage, limitMs) : undefined
 
 				// keep the started work so a timed-out step can wait for it
@@ -342,15 +346,20 @@ export class InspectionContext {
 					return pendingWork
 				}
 
+				// give an install's observer its own time after the command. the command stops at the install's limit
+				const observerMs = stage === "install" ? builtInLimits.observerMs : 0
+				const boundMs = Math.min(operation.timeoutMs + observerMs, this.remainingInspectionMs(true))
+				const stepBound = { ...operation, timeoutMs: Math.max(operation.timeoutMs, boundMs) }
+
 				// record a timed-out check step through its handler and rethrow everything else
 				try {
-					return await bounded(startWork, operation, toTimeoutError)
+					return await bounded(startWork, stepBound, toTimeoutError)
 				} catch (error) {
 					if (!onCheckTimeout || !(error instanceof CheckTimeoutError)) {
 						throw error
 					}
 
-					// wait for the sandbox to end the abandoned command, which frees the sandbox for the next check. keep a lost sandbox for recovery
+					// wait for the sandbox to end the abandoned command and free itself for the next check. keep a lost sandbox for recovery
 					const settledWork = pendingWork?.catch((lateError: unknown) => {
 						if (lateError instanceof SandboxUnavailableError) {
 							throw lateError

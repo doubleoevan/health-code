@@ -410,6 +410,9 @@ export function UpgradeView({ upgrade, repositoryUrl }: { upgrade: UpgradeCard; 
 			{patches.map((patch) => (
 				<PatchDetails key={patch.digest} patch={patch} upgrade={upgrade} repositoryUrl={repositoryUrl} />
 			))}
+
+			{/* unpublished patch */}
+			{upgrade.patchIssue && <p>{upgrade.patchIssue}</p>}
 		</article>
 	)
 }

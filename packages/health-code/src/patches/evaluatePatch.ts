@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import type { CodeFeatureMatch, Patch } from "../agentContracts.ts"
+import type { CodeFeatureMatch, Patch, PatchVerification } from "../agentContracts.ts"
 import { rethrowInspectionFailure } from "../collectEvents.ts"
-import { InspectionError, SandboxUnavailableError } from "../contracts.ts"
+import { InspectionError, PatchOutputTooLargeError, SandboxUnavailableError } from "../contracts.ts"
 import type { ModelInspection } from "../inspection/inspectModels.ts"
+import { LimitReachedError } from "../limitReached.ts"
+import { mebibyte } from "../limitSettings.ts"
 import { hasSecret } from "../redactSecrets.ts"
 import { attemptUpgrade } from "./attemptUpgrade.ts"
 import { bumpManifest, toManifestPath } from "./bumpManifest.ts"
 import { formatManifest } from "./formatManifest.ts"
+import { toAttemptLimitError } from "./toAttemptLimitError.ts"
 import {
 	cleanInstall,
+	NewTestFailureError,
 	type PatchEvidence,
 	recordCommit,
 	requireBaseline,
@@ -65,12 +69,21 @@ export async function evaluatePatch(
 			attemptStart = Date.now()
 			await attemptUpgrade(engine, evidence, state, match)
 		}
-		const patch = await context.group("setup", "Final patch check", () => preparePatch(evidence, state, match))
+
+		// give the Final patch check its own window
+		context.attemptEnd = undefined
+		const finalCheck = (): ReturnType<typeof preparePatch> => preparePatch(evidence, state, match)
+		const patch = await context.group({
+			stage: "setup",
+			label: "Final patch check",
+			work: finalCheck,
+			windowMs: context.finalCheckWindowMs(),
+		})
 		acceptPatch({ report, state, confirmed, match, patch })
 	} catch (error) {
 		// distinguish terminal inspection failures from patch rejection
 		rethrowInspectionFailure(error, context)
-		recordRejection({ error, report, match, confirmed, actions })
+		recordRejection({ error, context, report, match, confirmed, actions })
 
 		// Return the completed evidence when the runtime disappears during verification.
 		if (error instanceof SandboxUnavailableError) {
@@ -114,6 +127,12 @@ function acceptPatch({
 	}
 }
 
+// name the Patch size limit and the option that raises it
+function toPatchSizeError(maxPatchBytes: number): Error {
+	const size = `${(maxPatchBytes / mebibyte).toLocaleString("en-US")} MiB`
+	return new Error(`The tested patch is larger than ${size}. Raise limits.maxPatchBytes to export it.`)
+}
+
 async function preparePatch(evidence: PatchEvidence, state: State, match?: CodeFeatureMatch): Promise<Patch> {
 	const { report } = evidence
 
@@ -126,8 +145,15 @@ async function preparePatch(evidence: PatchEvidence, state: State, match?: CodeF
 	await workspace(evidence, { kind: "restore", tip: state.tip })
 
 	// verify the restored candidate before exporting replayed mailbox bytes
-	const verification = await verifyTree(evidence, state)
-	const mailbox = await workspace(evidence, { kind: "export", base: state.base, tip: state.tip })
+	const verification = await verifyTree(evidence, state).catch((error) => rerunNewFailure({ evidence, state, error }))
+	const mailbox = await workspace(evidence, { kind: "export", base: state.base, tip: state.tip }).catch((error) => {
+		throw error instanceof PatchOutputTooLargeError ? toPatchSizeError(evidence.context.maxPatchBytes) : error
+	})
+
+	// leave unpublished a Patch past the size limit, a malformed mailbox and one that holds a credential
+	if (Buffer.byteLength(mailbox, "utf8") > evidence.context.maxPatchBytes) {
+		throw toPatchSizeError(evidence.context.maxPatchBytes)
+	}
 	if (!mailbox.startsWith("From ") || hasSecret(mailbox)) {
 		throw new Error("Patch replay unavailable")
 	}
@@ -237,22 +263,32 @@ function hasConfirmedFailure(report: PatchEvidence["report"]): boolean {
 	)
 }
 function recordRejection({
-	error,
+	error: thrown,
+	context,
 	report,
 	match,
 	confirmed,
 	actions,
 }: {
 	error: unknown
+	context: PatchEvidence["context"]
 	report: PatchEvidence["report"]
 	match?: CodeFeatureMatch
 	confirmed: boolean
 	actions: string[]
 }): void {
-	// record why a feature adoption attempt stopped
+	// name the attempt's own limit and count it as a tried repair
+	const error = toAttemptLimitError({ error: thrown, context, role: match ? "featureAdoption" : "repair" })
+	if (error !== thrown && error instanceof Error) {
+		actions.push(error.message)
+	}
+
+	// record why a feature adoption attempt stopped, and the limit that stopped it
 	const reason = error instanceof Error ? error.message.slice(0, 600) : "Patch evidence unavailable"
+	const limitReached = error instanceof LimitReachedError ? error.limitReached : undefined
 	if (match) {
 		match.disposition = reason
+		Object.assign(match, limitReached && { limitReached })
 		return
 	}
 	if (
@@ -265,8 +301,28 @@ function recordRejection({
 	report.verdict = confirmed && actions.length ? "Can't fix" : "Untested"
 
 	// retain the bounded diagnosis and attempted repairs
-	report.diagnosis = { stopReason: reason, actions, breakingChange: report.releaseSummary.text }
+	report.diagnosis = {
+		stopReason: reason,
+		actions,
+		breakingChange: report.releaseSummary.text,
+		...(limitReached && { limitReached }),
+	}
 }
+
+type RerunNewFailureOptions = { evidence: PatchEvidence; state: State; error: unknown }
+
+// rerun a new test failure once on the restored tree, and keep the Patch only after a clean second run
+async function rerunNewFailure({ evidence, state, error }: RerunNewFailureOptions): Promise<PatchVerification> {
+	if (!(error instanceof NewTestFailureError)) {
+		throw error
+	}
+
+	// give the restore and the rerun a whole run's time, however long the first run took
+	evidence.context.extendGroup(evidence.context.finalCheckRunMs())
+	await workspace(evidence, { kind: "restore", tip: state.tip })
+	return { ...(await verifyTree(evidence, state)), unconfirmedCases: error.failedCases }
+}
+
 async function orderCommits(evidence: PatchEvidence, state: State): Promise<void> {
 	const [first, ...rest] = state.commits
 	if (!first) {

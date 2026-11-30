@@ -77,7 +77,7 @@ async function runAvailableUpgradeChecks(
 	adapter: EcosystemAdapter,
 	{ baseline, report }: { baseline: Baseline; report: UpgradeReport },
 ): Promise<void> {
-	// Keep diagnostic results under the locked policy while withholding attribution and patches.
+	// Keep diagnostic results under the locked policy, and publish no attribution or patches.
 	report.coverage = "partial"
 	if (isComparable(baseline.typecheck)) {
 		report.typecheck = excludeBaselineFailures(await adapter.typecheck(), baseline.typecheck)

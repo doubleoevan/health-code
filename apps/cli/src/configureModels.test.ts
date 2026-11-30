@@ -37,11 +37,15 @@ test("all four roles use origin-bound routes and ignore an inherited model key",
 		assert.throws(() => configureModels({ ...modelSettings, [name]: undefined }), new RegExp(`Set ${name} `))
 	}
 
-	// fall back to high price bounds and reject invalid ones
+	// use a known model's prices and fall back to high price bounds for another
 	const { HEALTH_CODE_MODEL_HOST, HEALTH_CODE_MODEL } = modelSettings
-	const unpriced = configureModels({ HEALTH_CODE_MODEL_HOST, HEALTH_CODE_MODEL })
+	const known = configureModels({ HEALTH_CODE_MODEL_HOST, HEALTH_CODE_MODEL })
+	assert.deepEqual(known.repair.pricing, { maxInputTokens: 1_000_000, inputUsdPerMillion: 4, outputUsdPerMillion: 20 })
+	const unpriced = configureModels({ HEALTH_CODE_MODEL_HOST, HEALTH_CODE_MODEL: "other-model" })
 	assert.equal(unpriced.repair.pricing.inputUsdPerMillion, 10)
 	assert.equal(unpriced.repair.pricing.outputUsdPerMillion, 50)
+
+	// reject a price that is not above zero
 	for (const price of ["0", "-1", "abc"]) {
 		assert.throws(() => configureModels({ ...modelSettings, HEALTH_CODE_INPUT_USD_PER_MILLION: price }), /INPUT_USD/)
 	}

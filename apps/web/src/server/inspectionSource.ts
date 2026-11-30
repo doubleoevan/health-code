@@ -10,6 +10,7 @@ type DispatchOptions = InspectionChoice & {
 	reuseUpgrade?: InspectionOptionsV2["reuseUpgrade"]
 	settings?: LaunchLimits
 	signal?: AbortSignal
+	onUsage?: InspectionOptionsV2["onUsage"]
 }
 
 // Bind hosted work to the checkout verified at admission.
@@ -27,12 +28,25 @@ export interface InspectionSource<Output extends InspectionOutput = InspectionOu
 			revision?: string
 			maxRegistryResponseMiB?: number
 			maxMemoryMiB?: number
+			maxGithubRequests?: number
 			onEvent: (event: SiteEvent) => void
 		},
 	): Promise<UpgradeMenu>
 	githubQuota?(): { remaining: number; resetAt: number } | undefined
+
+	// how long a fresh upgrade menu may wait for its upgrade menu request budget
+	upgradeMenuDurationMs?: number
 	inspect(repositoryUrl: string, emit: (event: SiteEvent) => void, options?: DispatchOptions): Promise<Output>
 	license(repository: { url: string; commit: string }): Promise<string | null>
-	recover(options?: { liveInspectionIds: ReadonlySet<string>; createdBefore: number }): Promise<number>
+	// delete the deployment's runtimes outside the live Inspections, those of finished Inspections at once and the
+	// rest once they are older than the cutoff
+	recover(options?: {
+		liveInspectionIds: ReadonlySet<string>
+		finishedInspectionIds?: ReadonlySet<string>
+		createdBefore: number
+	}): Promise<number>
 	maxDurationMs?: number
+
+	// the provider's upper bound in USD for a sandbox held this long
+	estimateMaxCost?(durationMs: number): number
 }

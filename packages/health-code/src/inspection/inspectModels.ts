@@ -9,7 +9,7 @@ import {
 	type UsageEvidence,
 	usageEvidence,
 } from "../checks/readUpgradeEvidence.ts"
-import { cleanupAllowance, type InspectionContext, rethrowInspectionFailure } from "../collectEvents.ts"
+import { type InspectionContext, rethrowInspectionFailure, toCleanupReserve } from "../collectEvents.ts"
 import {
 	InspectionError,
 	type InspectionEvent,
@@ -29,6 +29,7 @@ import {
 } from "../models/modelRequestSandbox.ts"
 import { evaluatePatch } from "../patches/evaluatePatch.ts"
 import { type PatchEvidence, workspace } from "../patches/verifyCandidate.ts"
+import { toInspectionWindow, toLimit } from "../readLimitSettings.ts"
 import { redactSecretsIn } from "../redactSecrets.ts"
 import { credentialTarget } from "../sandbox/setCredentialBinding.ts"
 import { readReleases } from "../upgrades/readReleases.ts"
@@ -68,9 +69,9 @@ export class ModelInspection {
 	constructor(readonly options: (InspectionOptionsV2 | ModelRequestSandboxOptions) & WithSandboxProvider) {
 		this.limits = {
 			...options.limits,
-			maxCostUsd: cap(options.limits?.maxCostUsd, 15),
+			maxCostUsd: toLimit("inspectionCost", options.limits?.maxCostUsd),
 			maxUpgrades: cap(options.limits?.maxUpgrades, 6),
-			maxDurationMs: cap(options.limits?.maxDurationMs, 3600000),
+			maxDurationMs: toInspectionWindow(options.limits, true).durationMs,
 		}
 		this.matchLimit = options.limits?.maxFeatureMatches ?? 3
 		if (!Number.isSafeInteger(this.matchLimit) || this.matchLimit < 0) {
@@ -98,7 +99,7 @@ export class ModelInspection {
 		// Reserve the repository runtime before admitting any inference.
 		const duration = this.limits.maxDurationMs
 		const reserve = options.sandboxProvider.estimateMaxCost(
-			duration + (this.modelRequestSandbox ? cleanupAllowance(duration) : 0),
+			duration + (this.modelRequestSandbox ? toCleanupReserve(duration) : 0),
 		)
 		if (!Number.isFinite(reserve) || reserve < 0) {
 			throw new InspectionError("pricing", "Sandbox price bound unavailable")
@@ -108,7 +109,27 @@ export class ModelInspection {
 			remainingMicros: Math.max(0, Math.floor((this.limits.maxCostUsd - reserve) * 1e6)),
 			end: Date.now() + this.limits.maxDurationMs,
 			usage: [],
+			onUsage: () => options.onUsage?.(this.meter.snapshot(this.ledger.usage)),
 		}
+	}
+
+	/**
+	 * Grows the Inspection's window toward `targetEnd` as far as the remaining spend pays for the open runtimes' longer
+	 * lives, and moves the model ledger's end and the reported time with it.
+	 */
+	growWindow(context: InspectionContext, targetEnd: number): void {
+		const toExtraMicros = (end: number): number => Math.ceil(this.meter.toExtensionUsd(end + context.cleanupMs) * 1e6)
+		const previousEnd = context.end
+		context.growWindow(targetEnd, (end) => toExtraMicros(end) <= this.ledger.remainingMicros)
+		if (context.end === previousEnd) {
+			return
+		}
+
+		// reserve the longer runtimes before any later model request
+		this.ledger.remainingMicros -= toExtraMicros(context.end)
+		this.meter.extend(context.end + context.cleanupMs)
+		this.ledger.end = context.end - context.cleanupMs
+		this.limits.maxDurationMs = context.end - context.started
 	}
 
 	get storedModelKeyCount(): number {

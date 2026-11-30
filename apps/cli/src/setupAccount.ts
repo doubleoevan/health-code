@@ -1,8 +1,14 @@
 import { Runta } from "@runta/runta-sdk"
-import { createSandboxProvider, readModelOrigin, type SandboxModelRoutes, toModelSecretName } from "health-code"
+import {
+	builtInLimits,
+	createSandboxProvider,
+	readModelOrigin,
+	type SandboxModelRoutes,
+	toModelSecretName,
+} from "health-code"
 import { configureModels } from "./configureModels.ts"
 import { personalProvider } from "./personalModelRequestSandboxes.ts"
-import { probeModelRequestSandbox, setupTimeoutMs } from "./probeModelRequestSandbox.ts"
+import { probeModelRequestSandbox } from "./probeModelRequestSandbox.ts"
 import { accountToken, readModelSettings, requireSettings, setupKey } from "./readEnvironmentSettings.ts"
 import { UserError } from "./userError.ts"
 
@@ -14,7 +20,7 @@ type Account = {
 
 const account: Account = {
 	async probe(token, route, end): Promise<void> {
-		const modelRequestSandbox = (await personalProvider(token, end)).modelRequestSandbox
+		const modelRequestSandbox = (await personalProvider({ token, end })).modelRequestSandbox
 		await probeModelRequestSandbox({ modelRequestSandbox, route, end })
 	},
 	check(token): Promise<void> {
@@ -22,7 +28,10 @@ const account: Account = {
 	},
 	store({ token, name, key }): Promise<unknown> {
 		// Hard-code the service that receives both account credentials.
-		return new Runta({ token, endpoint: "https://api.runta.com", timeoutMs: 10000 }).secrets.set(name, key)
+		return new Runta({ token, endpoint: "https://api.runta.com", timeoutMs: builtInLimits.controlCallMs }).secrets.set(
+			name,
+			key,
+		)
 	},
 }
 
@@ -33,7 +42,7 @@ export async function setupAccount(
 	requireSettings(environment)
 	const token = accountToken(environment)
 	const key = setupKey(environment)
-	const end = Date.now() + setupTimeoutMs
+	const end = Date.now() + builtInLimits.setupMs
 	const route = configureModels(environment).releaseSummary
 	const origin = readModelOrigin(environment)
 

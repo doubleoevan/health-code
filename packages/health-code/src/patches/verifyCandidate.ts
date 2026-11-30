@@ -1,14 +1,16 @@
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
 import type { Patch, PatchOperation, PatchVerification, UpgradeReportV2 } from "../agentContracts.ts"
+import { bounded } from "../boundOperation.ts"
 import type { NodeAdapter } from "../checks/checkProject.ts"
 import { excludeBaselineFailures } from "../checks/confirmCheck.ts"
 import type { UsageEvidence } from "../checks/readUpgradeEvidence.ts"
-import { bounded, type InspectionContext } from "../collectEvents.ts"
+import type { InspectionContext } from "../collectEvents.ts"
 import { InspectionError, type InspectionReport, type Observation, type Sandbox } from "../contracts.ts"
 import { lockfiles } from "../upgrades/readLockedDependencies.ts"
 import type { ReleaseNote } from "../upgrades/readReleases.ts"
 import { caseMatchesTitle } from "./testCaseName.ts"
+import { toPatchExportBytes } from "./toPatchExportBytes.ts"
 
 // Decode the sandbox command's existing wire format at the provider boundary.
 const patchVerificationInputsPage = z
@@ -58,6 +60,9 @@ export type State = {
 	dependencies: UpgradeReportV2["newDependencies"]
 	files: Map<string, string>
 	actions: string[]
+
+	// the tip the source files were last read at, so a turn with no commit since skips the re-read
+	filesTip?: string
 	requestedTests?: Record<string, string>
 	removedDependency?: string
 	expectedCases: { file: string; name: string }[]
@@ -120,6 +125,11 @@ export async function workspace(evidence: PatchEvidence, request: PatchOperation
 
 	// run the protected operation within the remaining inspection deadline
 	const operation = context.operation("setup")
+
+	// read an export's JSON reply only to the size its Patch size limit allows
+	if (request.kind === "export") {
+		Object.assign(operation, { maxOutputBytes: toPatchExportBytes(context.maxPatchBytes) })
+	}
 	const patchWorkspace = provider.patchWorkspace
 	return (await bounded((signal) => patchWorkspace(sandbox, request, { ...operation, signal }), operation)) ?? ""
 }
@@ -189,6 +199,19 @@ export function cleanInstall(current: Observation, baseline: Observation): boole
 	)
 }
 
+/**
+ * Reports a test comparison that failed against the Baseline, with the cases that failed where the Baseline did not.
+ */
+export class NewTestFailureError extends Error {
+	constructor(
+		message: string,
+		readonly failedCases: { file: string; name: string }[],
+	) {
+		super(message)
+		this.name = "NewTestFailureError"
+	}
+}
+
 export async function verifyTree(evidence: PatchEvidence, state: State): Promise<PatchVerification> {
 	requireBaseline(evidence)
 	const { adapter, baselinePatchVerificationInputs, baseInstall, baseTests, inspectionReport } = evidence
@@ -235,11 +258,26 @@ export async function verifyTree(evidence: PatchEvidence, state: State): Promise
 
 	// compare lifecycle hooks and cases with the Baseline
 	verifyLifecycleHooks(baselinePatchVerificationInputs.lifecycleHookSignatures, final.lifecycleHookSignatures)
-	verifyCases(baselinePatchVerificationInputs, final)
-	for (const { file, name } of state.expectedCases) {
-		if (!hasCase(final, file, name, "passed")) {
-			throw new Error("Edited test case did not pass")
+	try {
+		verifyCases(baselinePatchVerificationInputs, final)
+
+		// require every edited test case to pass
+		for (const { file, name } of state.expectedCases) {
+			if (!hasCase(final, file, name, "passed")) {
+				throw new Error("Edited test case did not pass")
+			}
 		}
+	} catch (error) {
+		// name the cases that failed where the Baseline did not
+		const baselineFailureKeys = new Set(
+			baselinePatchVerificationInputs.cases.flatMap(([file, name, status]) =>
+				status === "failed" ? [JSON.stringify([file, name])] : [],
+			),
+		)
+		const failedCases = final.cases
+			.filter(([file, name, status]) => status === "failed" && !baselineFailureKeys.has(JSON.stringify([file, name])))
+			.map(([file, name]) => ({ file, name }))
+		throw error instanceof Error ? new NewTestFailureError(error.message, failedCases) : error
 	}
 
 	// report newly discovered cases alongside the final check evidence

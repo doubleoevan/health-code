@@ -4,7 +4,7 @@ import { InspectionPrompts, readInvestigationPromptTemplate } from "../readPromp
 import { redactSecretsIn } from "../redactSecrets.ts"
 
 // the most serialized evidence one prompt can hold
-export const maxEvidenceBytes = 80_000
+export const maxEvidenceBytes = 600_000
 
 export async function buildPrompt(
 	role: ModelRole,

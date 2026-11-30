@@ -7,7 +7,16 @@ import { createFakeGithub, type FakeGithub, type FakePullRequest } from "health-
 type Files = Map<string, string>
 type FakeComment = { id: number; body: string; user: { login: string } }
 type FakeStatus = { context: string; state: string; description: string; target_url?: string }
-type FakePull = { author?: string; to: string; headRef?: string; headRepository?: string; files?: string[] }
+
+// a pull request's author, target version, branches and changed files
+type FakePull = {
+	author?: string
+	to: string
+	headRef?: string
+	headRepository?: string
+	baseRef?: string
+	files?: string[]
+}
 
 // one repository's pull requests, checks, references, statuses and comments, kept in memory
 export type FakeRepositoryApi = {
@@ -23,10 +32,11 @@ export type FakeRepositoryApi = {
 	commentCount: number
 	removedLabels: string[]
 
-	// what a test sets up: check conclusions by commit, permissions by login and open patch pull requests
+	// what a test sets up: check conclusions by commit, permissions by login, open patch pull requests and pull requests every commit lists first
 	checks: Map<string, Record<string, string>>
 	permissions: Map<string, string>
-	patchPullRequests: Map<string, number>
+	repairPullRequests: Map<string, number>
+	commitPullRequests: unknown[]
 }
 
 export const fakeRepository = "example/project"
@@ -66,6 +76,7 @@ export function createFakeRepositoryApi(pulls: Record<number, FakePull>): FakeRe
 			headCommit,
 			baseCommit,
 			headRef: pull.headRef,
+			baseRef: pull.baseRef,
 			headRepository: pull.headRepository,
 			changedFiles: pull.files,
 		}
@@ -89,7 +100,8 @@ export function createFakeRepositoryApi(pulls: Record<number, FakePull>): FakeRe
 		removedLabels: [],
 		checks: new Map(),
 		permissions: new Map(),
-		patchPullRequests: new Map(),
+		repairPullRequests: new Map(),
+		commitPullRequests: [],
 	}
 	api.request = (async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
 		// answer the workflow steps' endpoints first
@@ -135,7 +147,7 @@ const routes: Route[] = [
 	{ method: "GET", pattern: new RegExp(`^/commits/${commitPattern}/pulls$`), answer: listCommitPullRequests },
 	{ method: "GET", pattern: /^\/collaborators\/([^/]+)\/permission$/, answer: readPermission },
 	{ method: "GET", pattern: /^\/issues\/(\d+)\/comments$/, answer: listComments },
-	{ method: "GET", pattern: /^\/pulls$/, answer: listPatchPullRequests },
+	{ method: "GET", pattern: /^\/pulls$/, answer: listRepairPullRequests },
 ]
 
 // answer the first endpoint whose method and path match
@@ -148,6 +160,15 @@ function answer(call: Call): Response | undefined {
 		}
 	}
 	return undefined
+}
+
+// answer one page of a list as github does, with a Link header while more pages remain
+function toPage({ route, search }: Call, items: unknown[], wrap = (page: unknown[]): unknown => page): Response {
+	const perPage = Number(search.get("per_page") ?? 30)
+	const page = Number(search.get("page") ?? 1)
+	const next = `<https://api.github.com/repos/${fakeRepository}${route}?per_page=${perPage}&page=${page + 1}>; rel="next"`
+	const headers = page * perPage < items.length ? { link: next } : undefined
+	return Response.json(wrap(items.slice((page - 1) * perPage, page * perPage)), { headers })
 }
 
 function readFields(body: unknown): Record<string, string> {
@@ -232,9 +253,10 @@ function removeLabel({ api }: Call, match: RegExpExecArray): Response {
 	return Response.json([])
 }
 
-function listChecks({ api }: Call, match: RegExpExecArray): Response {
-	const checks = Object.entries(api.checks.get(match[1] ?? "") ?? {})
-	return Response.json({ check_runs: checks.map(([name, conclusion]) => ({ name, conclusion })) })
+function listChecks(call: Call, match: RegExpExecArray): Response {
+	const checks = Object.entries(call.api.checks.get(match[1] ?? "") ?? {})
+	const checkRuns = checks.map(([name, conclusion]) => ({ name, conclusion }))
+	return toPage(call, checkRuns, (page) => ({ check_runs: page }))
 }
 
 function listStatuses({ api }: Call, match: RegExpExecArray): Response {
@@ -242,20 +264,23 @@ function listStatuses({ api }: Call, match: RegExpExecArray): Response {
 }
 
 // keep the newest status of each context, as github's combined status does
-function readCombinedStatus({ api }: Call, match: RegExpExecArray): Response {
-	const newestFirst = api.statuses.get(match[1] ?? "") ?? []
+function readCombinedStatus(call: Call, match: RegExpExecArray): Response {
+	const newestFirst = call.api.statuses.get(match[1] ?? "") ?? []
 	const statuses = newestFirst.filter(
 		(status, index) => newestFirst.findIndex((item) => item.context === status.context) === index,
 	)
-	return Response.json({ statuses })
+	return toPage(call, statuses, (page) => ({ statuses: page }))
 }
 
 // list the open pull requests whose head is the commit
-function listCommitPullRequests({ pulls }: Call, match: RegExpExecArray): Response {
+function listCommitPullRequests(call: Call, match: RegExpExecArray): Response {
 	const commit = match[1] ?? ""
-	const numbers = Object.keys(pulls).filter((number) => toHeadCommit(Number(number)) === commit)
+	const numbers = Object.keys(call.pulls).filter((number) => toHeadCommit(Number(number)) === commit)
 	const head = { sha: commit, repo: { full_name: fakeRepository } }
-	return Response.json(numbers.map((number) => ({ number: Number(number), state: "open", head })))
+	return toPage(call, [
+		...call.api.commitPullRequests,
+		...numbers.map((number) => ({ number: Number(number), state: "open", head })),
+	])
 }
 
 // answer read for an account the test gave no permission
@@ -263,14 +288,14 @@ function readPermission({ api }: Call, match: RegExpExecArray): Response {
 	return Response.json({ permission: api.permissions.get(decodeURIComponent(match[1] ?? "")) ?? "read" })
 }
 
-function listComments({ api }: Call, match: RegExpExecArray): Response {
-	return Response.json(api.comments.get(Number(match[1])) ?? [])
+function listComments(call: Call, match: RegExpExecArray): Response {
+	return toPage(call, call.api.comments.get(Number(match[1])) ?? [])
 }
 
 // find the open pull request of a patch branch
-function listPatchPullRequests({ api, search }: Call): Response {
+function listRepairPullRequests({ api, search }: Call): Response {
 	const branch = (search.get("head") ?? "").split(":")[1] ?? ""
-	const number = api.patchPullRequests.get(branch)
+	const number = api.repairPullRequests.get(branch)
 	return Response.json(number ? [{ number, html_url: `https://github.com/${fakeRepository}/pull/${number}` }] : [])
 }
 

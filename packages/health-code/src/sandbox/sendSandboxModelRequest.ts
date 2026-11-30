@@ -2,9 +2,13 @@ import { setTimeout as delay } from "node:timers/promises"
 import { z } from "zod"
 import type { ModelReply, ModelRoute } from "../agentContracts.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import type { SandboxModelRequest } from "../models/modelRequestSandbox.ts"
 import { type Runtime, remainingOperation } from "./requestRuntime.ts"
 import { credentialTarget } from "./setCredentialBinding.ts"
+
+// the largest model reply body the sandbox returns
+export const maxModelReplyBytes = 1024 * 1024
 
 const tokens = z.number().int().nonnegative().optional()
 const anthropic = z.object({
@@ -49,7 +53,7 @@ async function post({
 		"--max-time",
 		String(seconds),
 		"--max-filesize",
-		"65536",
+		String(maxModelReplyBytes),
 		"--write-out",
 		operation.modelCallId ? "\n%{time_total} %{http_code}" : "\n%{http_code}",
 		"--data-binary",
@@ -67,7 +71,7 @@ async function post({
 	const result = await runtime.exec([...argv, "--", credentialTarget(route).href], {
 		stdin: JSON.stringify(body),
 		timeoutSecs: seconds,
-		maxOutputBytes: 65536 + 32,
+		maxOutputBytes: maxModelReplyBytes + 32,
 	})
 	if (result.exitCode || result.stdoutTruncated) {
 		throw new InspectionError("model-request-sandbox", "Model request sandbox HTTPS request failed")
@@ -103,7 +107,7 @@ export async function confirmGateway({
 			runtime,
 			route,
 			body: {},
-			operation: { ...probe, timeoutMs: Math.min(8000, probe.timeoutMs) },
+			operation: { ...probe, timeoutMs: Math.min(builtInLimits.modelProbeMs, probe.timeoutMs) },
 		}).catch(() => ({ status: 0 }))
 
 		// An empty body gets 401 before binding and a validation error after authentication.

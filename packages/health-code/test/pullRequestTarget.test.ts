@@ -86,6 +86,104 @@ for (const name of textFixtureNames) {
 			movedWith: [],
 		})
 	})
+
+	test(`a git dependency locked at a new commit in the recorded ${name} project is not an upgrade`, async () => {
+		const project = readFixtureProject(name).files
+		const at = (files: Files, commit: string): Files => withGitDependency({ files, name, commit })
+		const kept = await readTarget(github(at(project, "1".repeat(40)), at(moveWidget(project, "1.3.0"), "1".repeat(40))))
+		assert.ok("upgrade" in kept)
+		const moved = await readTarget(
+			github(at(project, "1".repeat(40)), at(moveWidget(project, "1.3.0"), "2".repeat(40))),
+		)
+		assert.equal(readReason(moved), "not-an-upgrade")
+	})
+
+	test(`a git dependency the recorded ${name} lockfile does not hold counts only when its address changes`, async () => {
+		// keep the unrecorded address at both commits, then point it somewhere new
+		const project = withGitDependency({ files: readFixtureProject(name).files, name })
+		assert.ok("upgrade" in (await readTarget(github(project, moveWidget(project, "1.3.0")))))
+
+		// point the unrecorded address at a new reference in the head
+		const readdressed = editJson(moveWidget(project, "1.3.0").get("package.json") ?? "", (manifest) => {
+			manifest.dependencies = { ...manifest.dependencies, gadget: "github:example/gadget#v2" }
+		})
+		const head = new Map(moveWidget(project, "1.3.0")).set("package.json", readdressed)
+		assert.equal(readReason(await readTarget(github(project, head))), "not-an-upgrade")
+	})
+}
+
+// declare gadget from GitHub and, given a commit, lock it there in the recorded project's lockfile format
+function withGitDependency({ files, name, commit }: { files: Files; name: string; commit?: string }): Files {
+	const changed = new Map(files)
+	changed.set(
+		"package.json",
+		editJson(changed.get("package.json") ?? "", (manifest) => {
+			manifest.dependencies = { ...manifest.dependencies, gadget: "github:example/gadget" }
+		}),
+	)
+
+	// write the entry the package manager records for the commit
+	const lockfile = gitLockEntries[name]
+	if (commit && lockfile) {
+		changed.set(lockfile.path, lockfile.lock(changed.get(lockfile.path) ?? "", commit))
+	}
+	return changed
+}
+
+type JsonObject = Record<string, Record<string, unknown>>
+
+function editJson(text: string, edit: (json: JsonObject) => void): string {
+	const json = JSON.parse(text)
+	edit(json)
+	return JSON.stringify(json)
+}
+
+const codeload = (commit: string): string => `https://codeload.github.com/example/gadget/tar.gz/${commit}`
+
+// the lockfile each recorded format writes and the entry it records for gadget from GitHub at one commit
+const gitLockEntries: Record<string, { path: string; lock: (text: string, commit: string) => string }> = {
+	// npm records the git address with the commit it resolved
+	npm: {
+		path: "package-lock.json",
+		lock: (text, commit) =>
+			editJson(text, (lock) => {
+				const resolved = `git+ssh://git@github.com/example/gadget.git#${commit}`
+				Object.assign(lock.packages ?? {}, { "node_modules/gadget": { version: "1.0.0", resolved } })
+			}),
+	},
+
+	// pnpm records the tarball of the commit in the importer
+	pnpm: {
+		path: "pnpm-lock.yaml",
+		lock: (text, commit) =>
+			editJson(text, (lock) => {
+				const root = lock.importers?.["."] as JsonObject
+				Object.assign(root.dependencies ?? {}, {
+					gadget: { specifier: "github:example/gadget", version: codeload(commit) },
+				})
+			}),
+	},
+
+	// bun records the commit in the resolution
+	bun: {
+		path: "bun.lock",
+		lock: (text, commit) =>
+			editJson(text, (lock) => {
+				Object.assign(lock.packages ?? {}, { gadget: [`gadget@github:example/gadget#${commit}`, {}, "example-gadget"] })
+			}),
+	},
+
+	// yarn records the tarball, and yarn 4 the commit in the resolution
+	yarn: {
+		path: "yarn.lock",
+		lock: (text, commit) =>
+			`${text}\n"gadget@github:example/gadget":\n  version "1.0.0"\n  resolved "${codeload(commit)}"\n`,
+	},
+	"yarn-modern": {
+		path: "yarn.lock",
+		lock: (text, commit) =>
+			`${text}\n"gadget@github:example/gadget":\n  version: 1.0.0\n  resolution: "gadget@https://github.com/example/gadget.git#commit=${commit}"\n`,
+	},
 }
 
 test("a major, a minor below 1.0 and a patch below 1.0 are told apart", async () => {
@@ -211,6 +309,25 @@ test("a downgrade, a removal and an addition are not upgrades", async () => {
 	const both = toNpmProject({ dependencies: { widget: "1.2.0", gadget: "1.0.0" } })
 	assert.equal(readReason(await readTarget(github(both, widget("1.2.0")))), "not-an-upgrade")
 	assert.equal(readReason(await readTarget(github(widget("1.2.0"), both))), "not-an-upgrade")
+})
+
+test("an upgrade that also adds a dependency from a git address is not an upgrade", async () => {
+	const gadget = "git+https://github.com/example/gadget.git"
+	const base = toNpmProject({ dependencies: { widget: "1.2.0" } })
+	const head = toNpmProject({ dependencies: { widget: "2.0.0", gadget } })
+	assert.equal(readReason(await readTarget(github(base, head))), "not-an-upgrade")
+
+	// keep the upgrade when the base already declared the same git dependency
+	const kept = await readTarget(github(toNpmProject({ dependencies: { widget: "1.2.0", gadget } }), head))
+	assert.deepEqual("upgrade" in kept && [kept.upgrade.dependency, kept.upgrade.to], ["widget", "2.0.0"])
+})
+
+test("an upgrade that also changes or removes a git dependency is not an upgrade", async () => {
+	const base = toNpmProject({ dependencies: { widget: "1.2.0", gadget: "github:example/gadget#v1" } })
+	const changed = toNpmProject({ dependencies: { widget: "2.0.0", gadget: "github:example/gadget#v2" } })
+	assert.equal(readReason(await readTarget(github(base, changed))), "not-an-upgrade")
+	const removed = toNpmProject({ dependencies: { widget: "2.0.0" } })
+	assert.equal(readReason(await readTarget(github(base, removed))), "not-an-upgrade")
 })
 
 test("the head repository and the changed files decide, never the author or the branch name", async () => {

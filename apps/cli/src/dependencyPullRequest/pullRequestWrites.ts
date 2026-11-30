@@ -50,21 +50,18 @@ export async function replaceComment(
 	client: GithubClient,
 	{ pullRequest, body }: { pullRequest: number; body: string },
 ): Promise<void> {
-	// ponytail: read the first 100 comments. page through them if a pull request gathers more
-	const listed = await client.get(`/issues/${pullRequest}/comments?per_page=100`)
-	if (listed.status !== 200 || !Array.isArray(listed.body)) {
-		throw new UserError(`GitHub answered ${listed.status} to the list of comments. Run the job again.`)
-	}
-
-	// find the comment an earlier report left
-	const earlier = listed.body.find((comment) => {
+	// find the comment an earlier report left, reading pages only until it appears
+	const earlierComment = await client.find(`/issues/${pullRequest}/comments?per_page=100`, (comment) => {
 		const text = readProperty(comment, "body")
 		const isOwn = readProperty(comment, "user", "login") === workflowLogin
 		return isOwn && typeof text === "string" && text.startsWith(commentMarker)
 	})
+	if (earlierComment.status !== 200) {
+		throw new UserError(`GitHub answered ${earlierComment.status} to the list of comments. Run the job again.`)
+	}
 
-	// replace the earlier comment, or add the first one
-	const commentId = readProperty(earlier, "id")
+	// replace the earlier comment, or add one when none is within the first pages
+	const commentId = readProperty(earlierComment.item, "id")
 	const answer =
 		typeof commentId === "number"
 			? await client.send("PATCH", `/issues/comments/${commentId}`, { body })

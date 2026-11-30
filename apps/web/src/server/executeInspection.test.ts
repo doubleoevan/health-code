@@ -6,6 +6,7 @@ import { LaunchService } from "./admitInspections.ts"
 import { createLocalSiteRuntime } from "./createLocalSiteRuntime.ts"
 import { createSite } from "./createSite.tsx"
 import { Inspections } from "./executeInspection.ts"
+import { waitFor } from "./fixtures/createTestSite.ts"
 import { modelSettings } from "./fixtures/modelSettings.ts"
 import { toLaunchLimits } from "./launchLimits.ts"
 import { AdmissionError, toUtcDay } from "./recordAdmissions.ts"
@@ -173,7 +174,14 @@ test("a sweep started before a failed deletion cannot reopen admission", async (
 		store,
 		{
 			...source,
-			recover: async (options) => (options && ++sweeps === 1 ? sweep.promise : 0),
+			// hold the first scheduled sweep, leave one runtime for the second and none after
+			recover: async (options) => {
+				if (!options) {
+					return 0
+				}
+				sweeps++
+				return sweeps === 1 ? sweep.promise : Number(sweeps === 2)
+			},
 			inspect: async () => {
 				entered.resolve()
 				return inspect.promise
@@ -189,7 +197,7 @@ test("a sweep started before a failed deletion cannot reopen admission", async (
 		hostname: "localhost",
 	})
 	await entered.promise
-	const earlierSweep = worker.reap()
+	const earlierSweep = worker.sweep()
 
 	// Simulate a deletion failure arriving after the older sweep took its snapshot.
 	const failure = new InspectionError("cleanup-failed", "Fixture cleanup failed")
@@ -199,9 +207,13 @@ test("a sweep started before a failed deletion cannot reopen admission", async (
 	await finished
 	sweep.resolve(0)
 
+	// check that the older sweep's inventory is discarded and the cleanup request's own sweep takes a fresh one
 	await earlierSweep
+	assert.equal(sweeps, 2)
 	assert.equal(worker.paused, true)
-	await worker.reap()
+
+	// reopen admission once a later sweep finds no runtime left
+	await worker.sweep()
 	assert.equal(worker.paused, false)
 	worker.stop()
 	store.database.close()
@@ -318,6 +330,61 @@ test("a failed deletion pauses paid work even when settlement must retry", async
 
 	await new Promise<void>((resolve) => worker.changes.once(id, resolve))
 	assert.equal(store.state(id), "failed")
+	worker.stop()
+	store.database.close()
+})
+
+test("a failed deletion is retried at once for the finished Inspection, while a running one stays live", async () => {
+	const source = createReplaySource(async () => {})
+	const sweeps: { finishedInspectionIds?: ReadonlySet<string>; liveInspectionIds: ReadonlySet<string> }[] = []
+	const running = Promise.withResolvers<never>()
+	const store = new InspectionStore(":memory:")
+
+	// start each Inspection under its own library ID. the first fails with its runtime left open, the second runs on
+	let started = 0
+	const worker = new Inspections(store, {
+		...source,
+		recover: async (options) => {
+			if (options) {
+				sweeps.push(options)
+			}
+			return 0
+		},
+		inspect: async (_url, emit) => {
+			const inspectionId = `library-${++started}`
+			const timestamp = new Date().toISOString()
+			emit({
+				version: 1,
+				type: "inspection.started",
+				inspectionId,
+				repositoryUrl: replayRepositoryUrl,
+				sequence: 1,
+				timestamp,
+			})
+			if (inspectionId === "library-2") {
+				return running.promise
+			}
+			const failure = new InspectionError("cleanup-failed", "Fixture cleanup failed")
+			failure.cleanupId = "fixture"
+			throw failure
+		},
+	})
+	await worker.start()
+
+	// fail the first Inspection and wait for the sweep it starts
+	const failedId = worker.submit(replayRepositoryUrl)
+	await waitFor(() => sweeps.length > 0, { attempts: 200 })
+	assert.equal(store.state(failedId), "failed")
+	assert.ok(sweeps[0]?.finishedInspectionIds?.has("library-1"))
+
+	// check that a later sweep keeps the running Inspection live
+	worker.submit(replayRepositoryUrl)
+	await waitFor(() => started >= 2, { attempts: 200 })
+
+	// sweep while the second Inspection runs
+	await worker.sweep()
+	assert.equal(sweeps.at(-1)?.finishedInspectionIds?.has("library-2"), false)
+	assert.ok(sweeps.at(-1)?.liveInspectionIds.has("library-2"))
 	worker.stop()
 	store.database.close()
 })

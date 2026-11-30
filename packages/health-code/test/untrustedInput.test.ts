@@ -234,11 +234,11 @@ test("a limit message starts with fixed text and prints a path without control c
 	const upgradeMenu = await listFiles({
 		"package.json": JSON.stringify({ workspaces: ["*"] }),
 		"package-lock.json": '{"lockfileVersion":3,"packages":{}}',
-		[`${directory}/package.json`]: `{"name":"${"n".repeat(1100000)}"}`,
+		[`${directory}/package.json`]: `{"name":"${"n".repeat(4_300_000)}"}`,
 	})
 	assert.equal(upgradeMenu.unreadable?.reason, "limit")
 	assert.match(
 		upgradeMenu.unreadable?.message ?? "",
-		/^The file ::error::rotate your token\?\/package\.json is 1\.0 MiB\./,
+		/^The file ::error::rotate your token\?\/package\.json is 4\.1 MiB\./,
 	)
 })

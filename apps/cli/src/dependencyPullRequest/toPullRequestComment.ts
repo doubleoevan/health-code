@@ -1,4 +1,12 @@
-import { type PullRequestTargetReason, pullRequestTargetMessages } from "health-code"
+import {
+	type LimitName,
+	type LimitReached,
+	limitSettings,
+	type PullRequestTargetReason,
+	pullRequestTargetMessages,
+	toLimitReachedText,
+} from "health-code"
+import { z } from "zod"
 
 // the hidden first line that finds the comment again
 export const commentMarker = "<!-- health-code:dependency-pull-request -->"
@@ -17,20 +25,60 @@ export type InspectedUpgrade = {
 
 	// the tested patch, its pull request and the packages each side moves alone
 	hasPatch: boolean
-	patchPullRequestUrl?: string
+	repairPullRequestUrl?: string
 	patchOnlyDependencies: string[]
 	pullRequestOnlyDependencies: string[]
 
-	// the measured costs and where the saved report is
+	// the reached limit that left the upgrade untested, the measured costs and where the saved report is
+	limitReachedText?: string
 	modelCostUsd?: number
 	sandboxCostUsd?: number
 	reportUrl?: string
 }
 
+// the fields of a reached limit the copy reads. a step name with characters outside letters, digits, underscores,
+// spaces and ,.'- is dropped
+const limitNames = Object.keys(limitSettings) as [LimitName, ...LimitName[]]
+export const limitReachedSchema = z.object({
+	limit: z.enum(limitNames),
+	valueMs: z.number().nonnegative().optional(),
+	valueUsd: z.number().nonnegative().optional(),
+	valueCount: z.number().int().nonnegative().optional(),
+	ranMs: z.number().nonnegative(),
+	step: z
+		.string()
+		.regex(/^[\w ,.'-]{1,80}$/)
+		.optional()
+		.catch(undefined),
+})
+
+// the workflow input that raises each limit a caller of the workflow can set
+const workflowInputs: Partial<Record<LimitName, string>> = {
+	jobTime: "timeout-minutes",
+	inspectionTime: "max-minutes",
+	inspectionTimeWithoutModels: "max-minutes",
+	install: "install-minutes",
+	typecheck: "typecheck-minutes",
+	tests: "tests-minutes",
+	inspectionCost: "max-cost-usd",
+	inspectionCostWithoutModels: "max-cost-usd",
+	weeklyCostCap: "weekly-cap-usd",
+}
+
+/**
+ * Writes a reached limit as a sentence that names the limit, its value and the workflow input that raises it.
+ */
+export function toWorkflowLimitReachedText(savedLimitReached: z.infer<typeof limitReachedSchema>): string {
+	const input = workflowInputs[savedLimitReached.limit]
+	const limitReached: LimitReached = { ...savedLimitReached, ...(input && { setting: `the ${input} input` }) }
+	return toLimitReachedText(limitReached)
+}
+
 // why a pull request got no inspection result
 export type NotInspected =
-	| { kind: "cap"; weeklyCapUsd: number }
+	| { kind: "cap"; weeklyCostCapUsd: number }
 	| { kind: "did-not-finish"; dependency: string; to: string; runUrl?: string }
+	| { kind: "limit-reached"; dependency: string; to: string; limitReachedText: string; runUrl?: string }
 	| { kind: "rejected"; rejection: string }
 	| { kind: "no-target"; reason: PullRequestTargetReason }
 
@@ -70,8 +118,8 @@ export function toNotInspectedComment(notInspected: NotInspected, label: string)
 
 function toNotInspectedSentence(notInspected: NotInspected, retryAdvice: string): string {
 	if (notInspected.kind === "cap") {
-		const cap = toUsd(notInspected.weeklyCapUsd)
-		return `${homeLink} did not try this upgrade. This week's spending cap of ${cap} is reached. An inspection can start again next week.`
+		const cap = toUsd(notInspected.weeklyCostCapUsd)
+		return `${homeLink} did not try this upgrade. The weekly cost cap of ${cap} is reached. An inspection can start again next week.`
 	}
 
 	// show the library's sentence as plain text, so a scoped package name mentions nobody
@@ -80,19 +128,26 @@ function toNotInspectedSentence(notInspected: NotInspected, retryAdvice: string)
 		return `${homeLink} started no sandbox for this upgrade.\n\n\`\`\`text\n${rejection}\n\`\`\``
 	}
 
-	// say that the inspection ended early and where its log is
+	// say that the inspection ended early, at which limit when one stopped it, and where its log is
 	if (notInspected.kind === "did-not-finish") {
 		const { dependency, to, runUrl } = notInspected
 		const runLink = runUrl ? ` See the [workflow run](${runUrl}).` : ""
 		return `${homeLink} did not finish its inspection of \`${dependency}\` ${to}.${runLink} ${retryAdvice}`
 	}
+
+	// name the limit that stopped it
+	if (notInspected.kind === "limit-reached") {
+		const { dependency, to, limitReachedText, runUrl } = notInspected
+		const runLink = runUrl ? ` See the [workflow run](${runUrl}).` : ""
+		return `${homeLink} stopped its inspection of \`${dependency}\` ${to}. ${limitReachedText}${runLink} ${retryAdvice}`
+	}
 	return `${homeLink} tries one upgrade at a time. ${pullRequestTargetMessages[notInspected.reason]}`
 }
 
 // link the tested patch's pull request, or say why there is none
-function toPatchLine({ hasPatch, patchPullRequestUrl, verdict, checks }: InspectedUpgrade): string {
-	if (patchPullRequestUrl) {
-		return `Tested patch: ${patchPullRequestUrl}`
+function toPatchLine({ hasPatch, repairPullRequestUrl, verdict, checks, limitReachedText }: InspectedUpgrade): string {
+	if (repairPullRequestUrl) {
+		return `Tested patch: ${repairPullRequestUrl}`
 	}
 
 	// an upgrade that passes as is gets no second pull request
@@ -103,7 +158,12 @@ function toPatchLine({ hasPatch, patchPullRequestUrl, verdict, checks }: Inspect
 		return `Tested patch: saved in the Inspection Report. Its pull request could not be opened. ${settingAdvice}`
 	}
 
-	// name the first check that did not pass for an upgrade that was not tested
+	// name the limit that left the upgrade untested, or the first check that did not pass
+	if (verdict === "Untested" && limitReachedText) {
+		return `No tested patch. ${limitReachedText}`
+	}
+
+	// otherwise name the check that did not pass, or the failed repair
 	const untestedCheck = (["install", "typecheck", "tests"] as const).find((check) => checks[check] !== "passed")
 	if (verdict === "Untested" && untestedCheck) {
 		return `No tested patch: the ${untestedCheck} check did not pass.`

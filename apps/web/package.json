@@ -19,7 +19,7 @@
 	"scripts": {
 		"build": "vite build",
 		"start": "bun src/server/server.ts",
-		"replay": "HEALTH_CODE_REPLAY=1 bun --watch src/server/developSite.ts",
-		"dev": "HEALTH_CODE_REPLAY=0 bun --watch src/server/developSite.ts"
+		"replay": "bun run --cwd ../../packages/health-code build && HEALTH_CODE_REPLAY=1 bun --watch src/server/developSite.ts",
+		"dev": "bun run --cwd ../../packages/health-code build && HEALTH_CODE_REPLAY=0 bun --watch src/server/developSite.ts"
 	}
 }

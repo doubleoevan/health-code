@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
-import type { InspectionModels, ModelRoute, Pricing } from "../agentContracts.ts"
+import type { InspectionModels, ModelRoute } from "../agentContracts.ts"
 import { InspectionError } from "../contracts.ts"
+import { readModelLimits } from "../readLimitSettings.ts"
 import type { SandboxModelRoutes } from "./modelRequestSandbox.ts"
 
 const modelVariable = "HEALTH_CODE_MODEL"
@@ -15,20 +16,19 @@ const roleVariables = {
 	featureAdoption: "HEALTH_CODE_ADOPTION_MODEL",
 } as const
 const priceVariables = ["HEALTH_CODE_INPUT_USD_PER_MILLION", "HEALTH_CODE_OUTPUT_USD_PER_MILLION"] as const
-
-// high price bounds that keep spend limits in force without price settings
-const defaultPrices = {
-	HEALTH_CODE_INPUT_USD_PER_MILLION: 10,
-	HEALTH_CODE_OUTPUT_USD_PER_MILLION: 50,
-} as const
+const roleSettingNames = ["SUMMARY", "MATCH", "REPAIR", "ADOPTION"].flatMap((role) =>
+	["INPUT_USD_PER_MILLION", "OUTPUT_USD_PER_MILLION", "MAX_INPUT_TOKENS"].map((name) => `HEALTH_CODE_${role}_${name}`),
+)
 
 // list the required settings before the optional overrides
 export const modelSettingNames = [
 	hostVariable,
 	modelVariable,
 	...priceVariables,
+	"HEALTH_CODE_MAX_INPUT_TOKENS",
 	protocolVariable,
 	...Object.values(roleVariables),
+	...roleSettingNames,
 ]
 
 /**
@@ -38,11 +38,6 @@ export function readModelRoutes(environment: NodeJS.ProcessEnv): SandboxModelRou
 	const address = readModelAddress(environment)
 	const { origin } = address
 	const protocol = readModelProtocol(environment, origin)
-	const pricing: Pricing = {
-		inputUsdPerMillion: readPriceBound(environment, priceVariables[0]),
-		outputUsdPerMillion: readPriceBound(environment, priceVariables[1]),
-		maxInputTokens: 65536,
-	}
 
 	// default to /v1 when the address has no path
 	const path = address.pathname.replace(/\/$/, "") || "/v1"
@@ -57,7 +52,7 @@ export function readModelRoutes(environment: NodeJS.ProcessEnv): SandboxModelRou
 		}
 		return {
 			modelId,
-			pricing,
+			pricing: readModelLimits(environment, role, modelId),
 			protocol,
 			baseUrl: `${origin}${path}`,
 			credential: { name: toModelSecretName(origin), header, valueTemplate },
@@ -69,15 +64,6 @@ export function readModelRoutes(environment: NodeJS.ProcessEnv): SandboxModelRou
 		repair: route("repair"),
 		featureAdoption: route("featureAdoption"),
 	}
-}
-
-function readPriceBound(environment: NodeJS.ProcessEnv, name: (typeof priceVariables)[number]): number {
-	const setting = environment[name]?.trim()
-	const price = setting ? Number(setting) : defaultPrices[name]
-	if (!Number.isFinite(price) || price <= 0) {
-		throw new InspectionError("invalid-model-settings", `Set ${name} to the model's price in USD per million tokens.`)
-	}
-	return price
 }
 
 /**

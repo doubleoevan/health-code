@@ -4,7 +4,7 @@ inputs:
   timeout-minutes:
     description: How long to wait for the inspection's status
     required: false
-    default: "75"
+    default: "270"
   require-inspection:
     description: Fail the step when no inspection result arrives
     required: false

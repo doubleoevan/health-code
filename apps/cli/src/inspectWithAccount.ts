@@ -1,8 +1,11 @@
 import {
 	type InspectionOptions,
+	type InspectionOptionsV2,
 	inspectRepository,
 	type ModelRequestSandboxEvent,
 	type ModelRequestSandboxInspectionReport,
+	readInspectionLimits,
+	readSandboxSize,
 	type SandboxProvider,
 } from "health-code"
 import { configureModels } from "./configureModels.ts"
@@ -11,10 +14,11 @@ import { accountToken, readGithubToken, requireSettings } from "./readEnvironmen
 
 // the choices a caller makes for one inspection
 export type InspectOptions = Pick<InspectionOptions, "revision" | "mode" | "upgrade" | "applicationEnvironment"> & {
-	limits?: InspectionOptions["limits"] & { maxFeatureMatches?: number }
+	limits?: InspectionOptionsV2["limits"]
 	repositoryUrl: string
 	signal: AbortSignal
 	onEvent: (event: ModelRequestSandboxEvent) => void
+	onUsage?: InspectionOptionsV2["onUsage"]
 }
 
 /**
@@ -31,11 +35,14 @@ export function inspectWithAccount(
 	function inspect(sandboxProvider: SandboxProvider): Promise<ModelRequestSandboxInspectionReport> {
 		return inspectRepository({
 			...options,
+			limits: { ...readInspectionLimits(environment), ...options.limits },
 			callerModelExecution: "modelRequestSandbox",
 			models,
 			sandboxProvider,
 			githubToken: readGithubToken(environment),
 		})
 	}
-	return options.sandboxProvider ? inspect(options.sandboxProvider) : personalProvider(token).then(inspect)
+	return options.sandboxProvider
+		? inspect(options.sandboxProvider)
+		: personalProvider({ token, size: readSandboxSize(environment) }).then(inspect)
 }

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { builtInLimits } from "../limitSettings.ts"
 
 const packageName = z.string().regex(/^(?:@[a-z0-9-]+\/)?[a-z0-9][\w.-]*$/)
 
@@ -27,7 +28,7 @@ export const decision = z.object({
 		.array(
 			z.union([
 				z.object({ file: z.string(), search: z.string().min(1), replacement: z.string() }),
-				z.object({ file: z.string(), contents: z.string().max(65536) }),
+				z.object({ file: z.string(), contents: z.string().max(builtInLimits.maxEditBytes) }),
 			]),
 		)
 		.max(24),

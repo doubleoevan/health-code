@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { type ModelRequestSandbox, type SandboxModelRoutes, toModelRequestSandboxName } from "health-code"
+import {
+	builtInLimits,
+	type ModelRequestSandbox,
+	type SandboxModelRoutes,
+	toModelRequestSandboxName,
+} from "health-code"
 import { UserError } from "./userError.ts"
-
-export const setupTimeoutMs = 120000
 
 /**
  * Verifies the stored model credential with one output token and reclaims its model request sandbox.
@@ -21,17 +24,17 @@ export async function probeModelRequestSandbox({
 
 	// Price the probe and its maximum runtime before creating anything.
 	const cost =
-		modelRequestSandbox.estimateMaxCost(setupTimeoutMs) +
+		modelRequestSandbox.estimateMaxCost(builtInLimits.setupMs) +
 		(price.fixedUsd ?? 0) +
 		(price.inputUsdPerMillion * price.maxInputTokens + price.outputUsdPerMillion) / 1e6
 
 	// Enforce a setup budget independent of any Inspection.
-	if (!Number.isFinite(cost) || cost > 15) {
-		throw new UserError("Setup probe exceeds the default $15 Inspection ceiling. Check model pricing.")
+	if (!Number.isFinite(cost) || cost > builtInLimits.setupCostUsd) {
+		throw new UserError(`The setup probe would cost more than $${builtInLimits.setupCostUsd}. Check model pricing.`)
 	}
 
 	// Check the remaining work window before claiming a cleanup identity.
-	const startup = sandboxOperation({ end, cap: 60000, reserve: 15000 })
+	const startup = sandboxOperation({ end, cap: builtInLimits.sandboxOpenMs, reserve: builtInLimits.closeReserveMs })
 	let failure: UserError | undefined
 
 	// Setup gets exactly one paid inference and keeps time for independent cleanup.
@@ -40,7 +43,7 @@ export async function probeModelRequestSandbox({
 		const reply = await modelRequestSandbox.send(
 			name,
 			{ role: "releaseSummary", route, prompt: "Reply OK.", output: 1 },
-			sandboxOperation({ end, cap: setupTimeoutMs, reserve: 15000 }),
+			sandboxOperation({ end, cap: builtInLimits.setupMs, reserve: builtInLimits.closeReserveMs }),
 		)
 
 		// Accept only usage covered by the setup reservation.
@@ -55,7 +58,7 @@ export async function probeModelRequestSandbox({
 		)
 	} finally {
 		try {
-			await modelRequestSandbox.close(name, sandboxOperation({ end, cap: 30000 }))
+			await modelRequestSandbox.close(name, sandboxOperation({ end, cap: builtInLimits.sandboxCloseMs }))
 		} catch {
 			failure = modelRequestSandboxCleanupError(name)
 		}

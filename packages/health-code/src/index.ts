@@ -87,7 +87,10 @@ export {
 	toUpgradeMenuReport,
 	type UpgradeMenu,
 } from "./inspection/listUpgrades.ts"
+export { toUsageCosts } from "./inspection/meterRuntimes.ts"
 export type { UpgradeMenuLimits } from "./inspection/upgradeMenuContext.ts"
+export { type LimitReached, toLimitReachedText } from "./limitReached.ts"
+export { builtInLimits, type LimitName, type LimitSetting, limitSettings } from "./limitSettings.ts"
 export { buildInvestigationPrompt } from "./models/buildPrompt.ts"
 export type {
 	ModelRequestSandbox,
@@ -110,6 +113,14 @@ export {
 	readModelRoutes,
 	toModelSecretName,
 } from "./models/readModelRoutes.ts"
+export {
+	readInspectionLimits,
+	readLimitSettings,
+	readLimitValues,
+	readModelLimits,
+	readSandboxSize,
+	toInspectionTimeInJob,
+} from "./readLimitSettings.ts"
 export type { PackageFile } from "./readPackageFile.ts"
 export { type PackageFileDigest, readPackageFileDigests } from "./readPackageFileDigests.ts"
 export {
@@ -121,6 +132,7 @@ export { createSandboxProvider, type ProviderOptions } from "./sandbox/createSan
 export { isExactVersion, packageManagerDisplayNames } from "./sandbox/packageManagerVersions.ts"
 export { reconcileSandboxes } from "./sandbox/reconcileSandboxes.ts"
 export { type InspectionMode, toInspectionMode } from "./toInspectionMode.ts"
+export { toDurationText } from "./toLimitText.ts"
 export { toRepositoryUrl } from "./toRepositoryUrl.ts"
 // export the fake GitHub, the release age notice and the upgrade menu types
 export {
@@ -130,6 +142,7 @@ export {
 	type FakeRepository,
 } from "./upgrades/createFakeGithub.ts"
 export { isPackageName } from "./upgrades/fetchRegistryVersions.ts"
+export { readBoundedBytes } from "./upgrades/readBoundedJson.ts"
 export { type MinimumReleaseAge, toReleaseAgeNotice } from "./upgrades/readCommittedReleaseAge.ts"
 export {
 	isAccountLogin,
@@ -153,6 +166,8 @@ export {
 	toFeaturePage,
 	type UpgradeFeatures,
 } from "./upgrades/readUpgradeFeatures.ts"
+export { readGithubRateLimit, toGithubHeaders } from "./upgrades/requestGithubApi.ts"
+export { RequestTimeoutError, requestWithHeaderTimeout } from "./upgrades/requestWithHeaderTimeout.ts"
 export {
 	type DependencyChoice,
 	dependenciesPerPage,
@@ -163,3 +178,4 @@ export {
 	type UpgradeMenuTarget,
 	type UpgradeMenuTarget as MenuTarget,
 } from "./upgrades/toUpgradeMenu.ts"
+export { toUtcTime } from "./upgrades/toUtcTime.ts"

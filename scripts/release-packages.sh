@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Keep the npm token away from the build and test commands.
-npm_token="${NPM_TOKEN:-}"
-unset NPM_TOKEN
+# Build and check without any publishing credential.
+test -z "${NPM_TOKEN:-}"
+test -z "${NODE_AUTH_TOKEN:-}"
+
+# Reject a pack or a public check without the executables' digests, before building anything.
+if [[ -z "${EXECUTABLE_FILES:-}" && ( "${1:-}" == "--pack" || "${1:-}" == "--verify-public" ) ]]; then
+  echo "Set EXECUTABLE_FILES to the folder of executable .files.json digests." >&2
+  exit 1
+fi
+if [[ -n "${EXECUTABLE_FILES:-}" ]] && ! compgen -G "$EXECUTABLE_FILES/*.files.json" >/dev/null; then
+  echo "$EXECUTABLE_FILES holds no executable digests." >&2
+  exit 1
+fi
 
 # Match the command workspace to the library release that ships it.
 version=$(node -p 'require("./packages/health-code/package.json").version')
@@ -23,10 +33,6 @@ done
 
 # Require the package files each standalone executable reports in the tarball, byte for byte.
 if [[ -n "${EXECUTABLE_FILES:-}" ]]; then
-  if ! compgen -G "$EXECUTABLE_FILES/*.files.json" >/dev/null; then
-    echo "$EXECUTABLE_FILES holds no executable digests." >&2
-    exit 1
-  fi
   mkdir -p "$artifacts/unpacked"
   tar -xzf "$artifacts/$(jq -r '.[0].filename' "$artifacts/health-code.json")" -C "$artifacts/unpacked"
 
@@ -36,11 +42,6 @@ if [[ -n "${EXECUTABLE_FILES:-}" ]]; then
     (cd "$artifacts/unpacked" && if sha256sum --version 2>&1 | grep -q GNU; then sha256sum --quiet --check; else shasum -a 256 --quiet --check; fi) < "$artifacts/expected.sha256"
   done
   echo "The tarball includes the package files every executable reports."
-
-# Refuse to stage or verify without the executables' digests.
-elif [[ "${1:-}" == "--stage" || "${1:-}" == "--verify-public" ]]; then
-  echo "Set EXECUTABLE_FILES to the folder of executable .files.json digests." >&2
-  exit 1
 fi
 
 # Exercise npm staging locally without making a registry change.
@@ -51,22 +52,19 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   exit 0
 fi
 
-# Permit registry writes only for matching tags in the designated workflow.
+# Pack only for matching tags in the designated workflow.
 test "${GITHUB_WORKFLOW_REF:-}" = "doubleoevan/health-code/.github/workflows/release.yml@refs/tags/v$version"
 test "${GITHUB_REF:-}" = "refs/tags/v$version"
 test "${GITHUB_ACTIONS:-}" = true
 
-# Require an OIDC-enabled tag push for staging and a read-only run for verification.
-if [[ "${1:-}" == "--stage" ]]; then
+# Pack on a tag push in a job that cannot request an OIDC token, and verify in a read-only run.
+if [[ "${1:-}" == "--pack" ]]; then
   test "${GITHUB_EVENT_NAME:-}" = push
-  test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+  test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+  test -n "${PACKAGE_FOLDER:-}"
 else
   test "${1:-}" = "--verify-public"
 fi
-test -z "${NODE_AUTH_TOKEN:-}"
-
-# Accept a token only to stage.
-[[ "$1" == "--stage" || -z "$npm_token" ]]
 registry=https://registry.npmjs.org
 
 pending=()
@@ -112,13 +110,11 @@ for name in health-code; do
     and any(.resolvedDependencies[]; .digest.gitCommit==$sha)' "$artifacts/build.json" >/dev/null
 done
 
-# npm rejects this repository's trusted publishing sign-in (npm/cli#9969).
-if [[ -n "$npm_token" ]]; then
-  printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$artifacts/npmrc"
-  export npm_config_userconfig="$artifacts/npmrc"
+# Hand the stage job the audited tarball, or nothing when the version is already public.
+if [[ "$1" == "--pack" ]]; then
+  mkdir -p "$PACKAGE_FOLDER"
+  for archive in "${pending[@]}"; do
+    cp "$artifacts/$archive" "$artifacts/health-code.json" "$PACKAGE_FOLDER/"
+  done
+  echo "pending=$([[ ${#pending[@]} -gt 0 ]] && echo true || echo false)" >> "${GITHUB_OUTPUT:-/dev/null}"
 fi
-
-# Stop after staging. The maintainer approves the version on npmjs.com.
-for archive in "${pending[@]}"; do
-  NPM_TOKEN="$npm_token" npm stage publish --registry="$registry" --provenance --access public "$artifacts/$archive"
-done

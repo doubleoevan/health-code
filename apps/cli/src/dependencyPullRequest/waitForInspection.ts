@@ -1,7 +1,7 @@
-import { isExactVersion, isGitObjectId, readPullRequestTarget } from "health-code"
+import { isExactVersion, isGitObjectId, readLimitValues, readPullRequestTarget } from "health-code"
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { UserError } from "../userError.ts"
-import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
+import { createGithubClient, type GithubClient, GithubTimeoutError, readProperty } from "./githubClient.ts"
 import { readWorkflowEvent, statusContext } from "./pullRequestSettings.ts"
 
 export const waitUsage = "Usage: health-code wait"
@@ -20,8 +20,8 @@ type WaitOptions = {
 	log?: (line: string) => void
 }
 
-const pollMs = 30_000
-const defaultWaitMinutes = 60
+// poll every 30 seconds for the first 10 minutes, then every 2 minutes, so long waits stay inside GitHub's hourly limit
+const toPollMs = (waitedMs: number): number => (waitedMs < 10 * 60_000 ? 30_000 : 120_000)
 
 /**
  * Waits on a pull request that holds one major upgrade until the inspection's status on its head is no longer pending.
@@ -86,22 +86,34 @@ async function pollStatus({
 	sleep: (milliseconds: number) => Promise<void>
 	now: () => number
 }): Promise<WaitOutcome> {
-	// read the time limit in minutes, or the default for anything that is not a positive number
-	const minutes = Number(environment.HEALTH_CODE_WAIT_MINUTES)
-	const waitMs = (Number.isFinite(minutes) && minutes > 0 ? minutes : defaultWaitMinutes) * 60_000
-	const deadline = now() + waitMs
+	// read the time limit in minutes and reject one that is not a number from 0 to its limit ceiling
+	const waitMs = readLimitValues(environment, ["waitTime"]).waitTime
+	const startedAt = now()
+	const deadline = startedAt + waitMs
 	for (;;) {
-		// take the latest status of each context for this commit. a poll that fails counts as no status yet
-		const response = await client.get(`/commits/${commit}/status?per_page=100`).catch((error: unknown) => {
-			if (signal?.aborted) {
-				throw error
-			}
-			return undefined
-		})
+		// take the latest status of each context for this commit. a poll the network drops or that times out counts as
+		// no status yet, and an answer the client rejects, such as a rejected token, a used-up request limit or a listing
+		// past its bound, stops the wait with its message
+		const response = await client
+			.getAll(`/commits/${commit}/status?per_page=100`, (body) => readProperty(body, "statuses"))
+			.catch((error: unknown) => {
+				// rethrow an abort or a rejected answer
+				const isRejected = error instanceof UserError && !(error instanceof GithubTimeoutError)
+				if (signal?.aborted || isRejected) {
+					throw error
+				}
+				return undefined
+			})
+
+		// stop on any other 4xx answer, which waiting will not change. a 5xx answer counts as no status yet
+		if (response && response.status >= 400 && response.status < 500) {
+			throw new UserError(
+				`GitHub answered the status listing with ${response.status}. The wait step stops instead of waiting for a status it cannot read.`,
+			)
+		}
 
 		// find the inspection's own status among them
-		const latestStatuses = readProperty(response?.body, "statuses")
-		const statuses = Array.isArray(latestStatuses) ? latestStatuses : []
+		const statuses = response?.items ?? []
 		const status = statuses.find((item) => readProperty(item, "context") === statusContext)
 		const state = readProperty(status, "state")
 
@@ -114,6 +126,7 @@ async function pollStatus({
 		}
 
 		// stop waiting once the next poll would pass the time limit
+		const pollMs = toPollMs(now() - startedAt)
 		if (now() + pollMs > deadline) {
 			return "timed-out"
 		}

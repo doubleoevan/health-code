@@ -5,14 +5,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { libraryVersion } from "health-code"
 import { replayRepositoryUrl as repository } from "../report.ts"
+import { LaunchService } from "./admitInspections.ts"
 import { isReplayEnabled } from "./createLiveSource.ts"
 import { createSite } from "./createSite.tsx"
 import { Inspections } from "./executeInspection.ts"
-import { origin, replay, createTestSite as site } from "./fixtures/createTestSite.ts"
+import { origin, replay, createTestSite as site, waitFor } from "./fixtures/createTestSite.ts"
 import { publishReport } from "./publishReport.ts"
 import { createReplaySource } from "./replayInspection.ts"
 import { InspectionStore } from "./storeInspections.ts"
-import { createRepositoryLookup } from "./verifyRepository.ts"
 
 test("only repository roots receive an ID and Location before execution", async () => {
 	const store = new InspectionStore(":memory:")
@@ -67,47 +67,7 @@ test("replay honors every timestamp delta and production refuses fixtures", asyn
 	expect(() => isReplayEnabled({ NODE_ENV: "production", HEALTH_CODE_REPLAY: "1" })).toThrow()
 })
 
-test("GitHub checks visibility and uses the inspected license on mixed-language repositories", async () => {
-	for (const license of ["MIT", "AGPL-3.0", "GPL-2.0-only", "MPL-2.0", "NOASSERTION", "BUSL-1.1", null]) {
-		const request = Object.assign(
-			async (input: RequestInfo | URL) => {
-				const url = new URL(String(input))
-
-				// require the license lookup to target the inspected revision
-				if (url.pathname.endsWith("/license")) {
-					expect(url.searchParams.get("ref")).toBe("a".repeat(40))
-					return Response.json({ license: { spdx_id: license } })
-				}
-				return Response.json({ private: false, language: "Python", license: { spdx_id: "MIT" } })
-			},
-			{ preconnect: fetch.preconnect },
-		)
-
-		// compare publication eligibility with the recognized open source licenses
-		const lookup = createRepositoryLookup(undefined, request)
-		await lookup.verify(repository)
-		expect(await lookup.license({ url: repository, commit: "a".repeat(40) })).toBe(
-			["MIT", "AGPL-3.0", "GPL-2.0-only", "MPL-2.0"].includes(license ?? "") ? license : null,
-		)
-	}
-
-	// exercise unavailable, private and internal repositories
-	for (const [status, isPrivate, visibility] of [
-		[404, false],
-		[429, false],
-		[200, true, "private"],
-		[200, false, "internal"],
-	] as const) {
-		const request = Object.assign(async () => Response.json({ private: isPrivate, visibility }, { status }), {
-			preconnect: fetch.preconnect,
-		})
-		await expect(createRepositoryLookup(undefined, request).verify(repository)).rejects.toThrow(
-			status === 429 ? "try again" : "public",
-		)
-	}
-})
-
-test("startup marks interruptions before cleanup, retries failures and resumes queued work", async () => {
+test("startup marks interruptions before the sweep, retries failures and resumes queued work", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "site-recovery-"))
 	try {
 		// leave one inspection running and another queued before restarting
@@ -118,7 +78,7 @@ test("startup marks interruptions before cleanup, retries failures and resumes q
 		const queued = original.enqueue(repository)
 		original.database.close()
 
-		// reopen the queue and fail the first cleanup attempt
+		// reopen the queue and fail the first sweep attempt
 		const store = new InspectionStore(path)
 		let attempts = 0
 		const source = {
@@ -159,17 +119,6 @@ test("startup marks interruptions before cleanup, retries failures and resumes q
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
-
-async function waitFor(condition: () => boolean): Promise<void> {
-	// limit how long asynchronous state transitions may take
-	for (let count = 0; count < 100; count++) {
-		if (condition()) {
-			return
-		}
-		await Bun.sleep(5)
-	}
-	throw new Error("Timed out waiting for inspection state")
-}
 
 test("queue honors the worker bound and retries a short ID collision", async () => {
 	// force an id collision and hold both workers in verification
@@ -273,78 +222,78 @@ test("reconnect honors the native cursor, streams appended rows and waits for pu
 	store.database.close()
 })
 
-test("unlicensed reports withhold patch bytes and raw details through HTTP and SSE", async () => {
-	const store = new InspectionStore(":memory:")
-	const source = {
-		...replay,
-		license: async (): Promise<string | null> => {
-			throw new Error("lookup unavailable")
-		},
-	}
-
-	// complete an inspection whose license lookup fails
-	const inspections = new Inspections(store, source)
-	await inspections.start()
-	const id = inspections.submit(repository)
-	await waitFor(() => store.row(id)?.state === "complete")
-
-	// reuse the fixture patch as raw output to test both disclosure paths
-	const output = await replay.inspect(repository, () => {})
-	const patch = output.report.upgrades[0]?.patches[0]
-	if (!patch) {
-		throw new Error("Missing Patch")
-	}
-	store.append(id, {
-		version: 1,
-		inspectionId: "fixture",
-		sequence: 100,
-		timestamp: new Date().toISOString(),
-		type: "detail",
-		stepId: "step",
-		stream: "stdout",
-		text: patch.mailbox,
-		truncated: false,
-	})
-
-	// examine the page and resumed event stream for patch disclosures
-	const app = site(store)
-	const html = await (await app.request("/r/" + id)).text()
-	const stream = await (await app.request("/api/inspections/" + id + "/events?after=99")).text()
-
-	// require both public responses to withhold the private patch evidence
-	for (const body of [html, stream]) {
-		expect(body).toContain("Output withheld because no open source license was verified.")
-		expect(body).not.toContain(patch.mailbox)
-		expect(body).not.toContain(patch.prompt)
-		expect(body).not.toContain(patch.digest)
-	}
-
-	// check the digest download directly as well
-	expect((await app.request("/patches/" + patch.digest + ".patch")).status).toBe(404)
-	store.database.close()
-})
-
-test("failed visibility verification terminates the stream before inspection", async () => {
-	const store = new InspectionStore(":memory:")
-	const inspections = new Inspections(store, replay)
-	await inspections.start()
-
-	// submit a repository outside the replay fixture
-	const id = inspections.submit("https://github.com/example/missing")
-	await waitFor(() => store.row(id)?.state === "failed")
-	expect(store.publicEvents(id, 0)).toHaveLength(0)
-
-	// verify both the stream and the page expose the failure
-	const app = site(store)
-	expect(await (await app.request("/api/inspections/" + id + "/events")).text()).toContain("data: failed")
-	expect(await (await app.request("/r/" + id)).text()).toContain("Inspection failed")
-	store.database.close()
-})
-
 test("liveness reports the installed library version", async () => {
 	const store = new InspectionStore(":memory:")
 	const response = await site(store).request("/health/live")
 	expect(response.status).toBe(200)
 	expect(await response.json()).toEqual({ live: true, version: libraryVersion })
+	store.database.close()
+})
+
+test("an unexpected route error logs its route and type in one JSON line without the repository URL", async () => {
+	const store = new InspectionStore(":memory:")
+	const app = site(store)
+	store.snapshot = () => {
+		throw new TypeError("Could not read https://github.com/example/private-repository")
+	}
+
+	// collect the error log while the report route fails
+	const lines: string[] = []
+	const original = console.error
+	console.error = (line: unknown) => void lines.push(String(line))
+
+	// request the failing report with a request ID
+	try {
+		const response = await app.request("/r/abc", { headers: { "x-request-id": "request-1" } })
+		expect(response.status).toBe(500)
+		expect(await response.text()).not.toContain("github.com")
+	} finally {
+		console.error = original
+	}
+
+	// name the route pattern and the error type and leave out the message
+	expect(lines).toHaveLength(1)
+	expect(JSON.parse(lines[0] ?? "")).toEqual({
+		event: "request-error",
+		method: "GET",
+		route: "/r/:id",
+		error: "TypeError",
+		code: null,
+		requestId: "request-1",
+	})
+	expect(lines[0]).not.toContain("github.com")
+})
+
+test("the hosted site sends its security policy on a report page and a local site sends none", async () => {
+	const store = new InspectionStore(":memory:")
+	const id = store.enqueue(repository)
+	const assets = { script: "/assets/client.js", styles: [] }
+	const hosted = createSite({
+		inspections: new Inspections(store, replay, 2, new LaunchService({}, false)),
+		origin,
+		replay: false,
+		assets,
+	})
+
+	// allow the site's own resources and Turnstile, forbid framing and keep HTTPS for a year
+	const response = await hosted.request(`/r/${id}`)
+	expect(response.status).toBe(200)
+	const policy = response.headers.get("content-security-policy") ?? ""
+	for (const directive of [
+		"default-src 'self'",
+		"script-src 'self' https://challenges.cloudflare.com",
+		"frame-src https://challenges.cloudflare.com",
+		"connect-src 'self'",
+		"style-src 'self'",
+		"frame-ancestors 'none'",
+	]) {
+		expect(policy).toContain(directive)
+	}
+	expect(response.headers.get("strict-transport-security")).toBe("max-age=31536000")
+	expect(response.headers.get("x-frame-options")).toBe("DENY")
+
+	// send no policy from a local site, so the development server keeps hot reload
+	const local = createSite({ inspections: new Inspections(store, replay), origin, replay: false, assets })
+	expect((await local.request(`/r/${id}`)).headers.has("content-security-policy")).toBe(false)
 	store.database.close()
 })

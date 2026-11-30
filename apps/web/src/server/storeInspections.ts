@@ -1,73 +1,63 @@
-import { Database } from "bun:sqlite"
-import { randomBytes, randomUUID } from "node:crypto"
+import type { Database } from "bun:sqlite"
+import { randomBytes } from "node:crypto"
 import { InspectionError, toInspectionMode, type Upgrade } from "health-code"
 import type { SiteEvent, Snapshot } from "../report.ts"
+import { type GithubReadCache, openGithubReadCache } from "./cacheGithubReads.ts"
 import { isReusableReport, UpgradeCache } from "./cacheUpgrades.ts"
 import type { InspectionChoice } from "./inspectionSource.ts"
-import { type Publication, readPublishedReport, withheldReason } from "./publishReport.ts"
-import { AdmissionLedger, migrateAdmissions } from "./recordAdmissions.ts"
+import { InspectionSpendRecords } from "./measureInspectionSpend.ts"
+import { openInspectionDatabase } from "./openInspectionDatabase.ts"
+import {
+	type Publication,
+	readPublishedReport,
+	restoreRegistryLookupIssue,
+	unlicensedOutputReason,
+} from "./publishReport.ts"
+import { AdmissionLedger } from "./recordAdmissions.ts"
+import { PatchStore } from "./storePatches.ts"
 import { UpgradeMenuLedger } from "./storeUpgradeMenus.ts"
 
-// use the final report's license once it exists and the license recorded before the run until then
+// what a visitor reads about an Inspection the server stopped when it restarted
+export const restartMessage =
+	"This inspection was interrupted when the server restarted. You can start a new inspection."
+
+// use the final report's license once it exists and the license recorded before the Inspection starts until then
 const licenseColumn = `CASE WHEN report IS NULL
    THEN (SELECT license FROM inspected_licenses l WHERE l.id=inspections.id) ELSE json_extract(report,'$.license') END`
+
+// how an Inspection that did not complete ended
+export type TerminalState = "failed" | "stopped" | "interrupted"
 
 type StoredRow = Pick<Snapshot, "id" | "state" | "repositoryUrl" | "message"> & { report: string | null }
 
 // a running inspection that is not an upgrade menu build
 const abandonedInspection = "state='running' AND id NOT IN (SELECT id FROM upgrade_menus)"
 
+/**
+ * Keeps the Inspection queue, events, reports and ledgers in the Inspection database.
+ */
 export class InspectionStore {
+	// the database, its ledgers and the GitHub read cache
 	readonly database: Database
 	readonly admission: AdmissionLedger
+	readonly spend: InspectionSpendRecords
+	readonly githubReads: GithubReadCache
 	readonly upgrades: UpgradeCache
 	readonly upgradeMenus: UpgradeMenuLedger
+	readonly patches: PatchStore
 	constructor(
 		path: string,
 		readonly makeId: () => string = () => randomBytes(12).toString("base64url"),
 	) {
-		// open the database with concurrent readers enabled
-		this.database = new Database(path, { create: true, strict: true })
-		this.database.run("PRAGMA journal_mode=WAL")
-		const version = this.database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version
-
-		// Capture committed pages and WAL contents before upgrading a persisted schema.
-		if ((version === 1 || version === 2) && path !== ":memory:") {
-			this.database.query("VACUUM INTO ?").run(`${path}.v${version}.${randomUUID()}.backup`)
-		}
-
-		// create the queue, event log and patch store in one transaction
-		if (version === 0) {
-			this.database.transaction(() =>
-				this.database.exec(`
-   CREATE TABLE inspections(id TEXT PRIMARY KEY, repositoryUrl TEXT NOT NULL, state TEXT NOT NULL, message TEXT, report TEXT, libraryId TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, updated TEXT DEFAULT CURRENT_TIMESTAMP);
-   CREATE INDEX queued_inspections ON inspections(state);
-   CREATE TABLE events(id TEXT NOT NULL,sequence INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(id,sequence));
-   CREATE TABLE patches(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL);
-   PRAGMA user_version=1;
-  `),
-			)()
-		} else if (version !== 1 && version !== 2 && version !== 3) {
-			throw new Error("Unsupported inspection database version")
-		}
-
-		// add storage for the original library report
-		if (version === 0 || version === 1) {
-			this.database.transaction(() =>
-				this.database.exec(
-					"CREATE TABLE source_reports(id TEXT PRIMARY KEY,payload TEXT NOT NULL); PRAGMA user_version=2",
-				),
-			)()
-		}
-		if (version !== 3) {
-			migrateAdmissions(this.database)
-		}
-
-		// Attach the admission ledger to this same SQLite connection.
-		this.database.exec("CREATE TABLE IF NOT EXISTS inspection_choices(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
-		this.database.exec("CREATE TABLE IF NOT EXISTS inspected_licenses(id TEXT PRIMARY KEY, license TEXT NOT NULL)")
+		// open the database at the current schema, and attach the admission ledger to the same connection
+		this.database = openInspectionDatabase(path)
 		this.admission = new AdmissionLedger(this.database)
-		this.upgrades = new UpgradeCache(this.database)
+		this.spend = new InspectionSpendRecords(this.database, this.admission)
+
+		// keep GitHub reads in their own database, and reusable upgrades, upgrade menus and Patches in this one
+		this.githubReads = openGithubReadCache(path)
+		this.patches = new PatchStore(this.database, path)
+		this.upgrades = new UpgradeCache(this.database, (digest) => this.patches.readText(digest))
 		this.upgradeMenus = new UpgradeMenuLedger(this.database)
 	}
 	position(id: string): number | null {
@@ -230,10 +220,24 @@ export class InspectionStore {
 					.query(
 						`UPDATE inspections SET state='interrupted',message=?,updated=CURRENT_TIMESTAMP WHERE ${abandonedInspection}`,
 					)
-					.run("This inspection was interrupted when the server restarted. You can start a new inspection.")
+					.run(restartMessage)
 				return abandoned
 			})
 			.immediate()
+	}
+
+	/**
+	 * Returns the library IDs of Inspections that are no longer queued or running and changed since a time, whose
+	 * runtimes the site can delete at once.
+	 */
+	finishedLibraryIds(updatedSince: number): Set<string> {
+		const rows = this.database
+			.query<{ libraryId: string }, [number]>(
+				`SELECT libraryId FROM inspections WHERE libraryId IS NOT NULL AND updated>=datetime(?,'unixepoch')
+				AND state NOT IN ('queued','running')`,
+			)
+			.all(Math.floor(updatedSince / 1000))
+		return new Set(rows.map((row) => row.libraryId))
 	}
 
 	append(id: string, event: SiteEvent): void {
@@ -269,26 +273,9 @@ export class InspectionStore {
 				this.upgrades.attachPatches(row.id, report)
 			}
 
-			// Preserve the reason on reports saved with the earlier field name.
-			if (
-				report &&
-				!report.registryLookupIssue &&
-				"discoveryIssue" in report &&
-				typeof report.discoveryIssue === "string"
-			) {
-				report.registryLookupIssue = report.discoveryIssue
-			}
-
-			// Recover the reason from the timeline when an empty report has none.
-			if (
-				report &&
-				!report.registryLookupIssue &&
-				!report.upgrades.length &&
-				events.some(
-					(event) => event.type === "step.finished" && event.summary === "registry" && event.status === "failed",
-				)
-			) {
-				report.registryLookupIssue = "Couldn’t list available upgrades: registry lookup failed."
+			// restore the registry lookup reason on older and empty reports
+			if (report) {
+				restoreRegistryLookupIssue(report, events)
 			}
 
 			const choice = this.choice(id)
@@ -315,11 +302,11 @@ export class InspectionStore {
 			.get(id)?.state
 	}
 	publicEvents(id: string, after: number, limit = -1): SiteEvent[] {
-		// withhold raw command output from the initial page and event stream
+		// hide raw command output from the initial page and event stream
 		const events = this.database.query<{ payload: string }, [string, number, number]>(`
    SELECT CASE WHEN json_extract(payload,'$.type')='detail' THEN json_set(payload,'$.text',CASE WHEN ${licenseColumn} IS NOT NULL THEN ''
         WHEN state IN ('queued','running') THEN 'Output is hidden until GitHub confirms an open source license for this repo...'
-        ELSE '${withheldReason}' END)
+        ELSE '${unlicensedOutputReason}' END)
      ELSE payload END AS payload
    FROM events JOIN inspections USING(id) WHERE id=? AND sequence>? ORDER BY sequence LIMIT ?
    `)
@@ -350,7 +337,10 @@ export class InspectionStore {
 		)
 	}
 	finish(id: string, publication: Publication): void {
-		// publish the original report, patch bytes and public report atomically
+		// write large Patches to their files first, so the report never links a missing one
+		const databasePatches = this.patches.writeFiles(publication.blobs)
+
+		// publish the original report, small patch bytes and public report atomically
 		this.database.transaction(() => {
 			const report = publication.original
 			if (report.version === 2) {
@@ -371,11 +361,11 @@ export class InspectionStore {
 					.run(report.selection.limit, id)
 			}
 
-			// Store immutable patch bytes alongside their source report.
-			this.database.query("INSERT INTO source_reports VALUES(?,?)").run(id, JSON.stringify(publication.original))
-			for (const [digest, bytes] of publication.blobs) {
-				this.database.query("INSERT INTO patches VALUES(?,?) ON CONFLICT DO NOTHING").run(digest, bytes)
-			}
+			// store the source report without the mailboxes kept as files, and the small Patches beside it
+			this.database
+				.query("INSERT INTO source_reports VALUES(?,?)")
+				.run(id, this.patches.toStoredReport(publication.original, databasePatches))
+			this.patches.insert(databasePatches)
 
 			// mark the inspection complete with its public projection
 			this.database
@@ -389,7 +379,7 @@ export class InspectionStore {
 		id: string
 		message: string
 		dispatched: boolean
-		state?: "failed" | "stopped"
+		state?: TerminalState
 		failure?: InspectionError
 	}): void {
 		const { id, state = "failed", message, dispatched, failure } = input
@@ -412,13 +402,5 @@ export class InspectionStore {
 				.query("UPDATE inspections SET state=?,message=?,updated=CURRENT_TIMESTAMP WHERE id=?")
 				.run(state, message, id)
 		})()
-	}
-
-	// look up the exact bytes for a verified patch digest
-	patch(digest: string): Uint8Array | null {
-		return (
-			this.database.query<{ bytes: Uint8Array }, [string]>("SELECT bytes FROM patches WHERE digest=?").get(digest)
-				?.bytes ?? null
-		)
 	}
 }

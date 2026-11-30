@@ -1,23 +1,24 @@
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { explainedErrorCodes, InspectionError, type UpgradeMenu } from "health-code"
+import { builtInLimits, explainedErrorCodes, InspectionError, limitSettings, type UpgradeMenu } from "health-code"
 import type { SiteEvent } from "../report.ts"
 import { defaultMaxUpgradeMenuMemoryMiB, defaultMaxUpgradeMenuResponseMiB } from "./launchLimits.ts"
-import { toUtcTime } from "./recordAdmissions.ts"
+import { toRateLimitMessage } from "./recordAdmissions.ts"
 
 const mebibyte = 1024 * 1024
 
 // the limits for an upgrade menu the site builds
-const upgradeMenuLimits = {
-	maxDurationMs: 45000,
-	maxWorkspaces: 100,
-	maxLockfileBytes: 8 * mebibyte,
-	maxTotalBytes: 12 * mebibyte,
-	registryConcurrency: 4,
-}
+const upgradeMenuLimits = { ...builtInLimits.siteFiles, registryConcurrency: 4 }
 
 // the most GitHub requests one build sends. it reads the commit, visibility and tree, then each manifest and configuration file
 export const maxUpgradeMenuRequests = 10 + upgradeMenuLimits.maxWorkspaces
+
+// the share of the GitHub requests left above the floor that one build may spend, and the fewest a build starts with
+const upgradeMenuQuotaShare = 0.25
+export const minUpgradeMenuRequests = 25
+
+// the failure code of a build that spent its GitHub requests
+export const githubBudgetCode = "github-budget"
 
 // what the site tells a visitor about an upgrade menu it could not build
 export const upgradeMenuFailedMessage = "The upgrade menu could not be built."
@@ -30,8 +31,13 @@ type UpgradeMenuRequest = {
 	repositoryUrl: string
 	revision?: string
 	githubToken?: string
+	githubCachePath?: string
+	maxGithubRequests?: number
+
+	// the operator's response, memory and time limits
 	maxRegistryResponseMiB?: number
 	maxMemoryMiB?: number
+	maxDurationMs?: number
 }
 
 // the messages the build process sends back. each event comes first, then the upgrade menu or a typed failure
@@ -59,12 +65,14 @@ export function buildUpgradeMenuInProcess({
 	request,
 	onEvent,
 	entryPath = defaultEntryPath,
-	timeoutMs = upgradeMenuLimits.maxDurationMs + terminationGraceMs,
+	timeoutMs,
 }: BuildUpgradeMenuOptions): Promise<UpgradeMenu> {
 	const { promise, resolve, reject } = Promise.withResolvers<UpgradeMenu>()
 	const {
 		maxRegistryResponseMiB = defaultMaxUpgradeMenuResponseMiB,
 		maxMemoryMiB = defaultMaxUpgradeMenuMemoryMiB,
+		maxDurationMs = limitSettings.siteUpgradeMenuTime.defaultValue,
+		maxGithubRequests = maxUpgradeMenuRequests,
 		...listUpgradesOptions
 	} = request
 	const maxMemoryBytes = maxMemoryMiB * mebibyte
@@ -94,7 +102,10 @@ export function buildUpgradeMenuInProcess({
 	})
 
 	// reject the build at its time limit. a parser that never returns would hold the process
-	const timer = setTimeout(() => reject(new InspectionError("deadline", tookTooLongMessage)), timeoutMs)
+	const timer = setTimeout(
+		() => reject(new InspectionError("deadline", tookTooLongMessage)),
+		timeoutMs ?? maxDurationMs + terminationGraceMs,
+	)
 
 	// answer a build past its memory limit as a repository the upgrade menu cannot read
 	const memoryCheck = setInterval(() => {
@@ -103,9 +114,9 @@ export function buildUpgradeMenuInProcess({
 		}
 	}, memoryCheckMs)
 
-	// send the request with the site limits
-	const limits = { ...upgradeMenuLimits, maxRegistryResponseBytes: maxRegistryResponseMiB * mebibyte }
-	child.send({ ...listUpgradesOptions, limits })
+	// send the request with the site limits and its upgrade menu request budget
+	const limits = toUpgradeMenuLimits({ maxDurationMs, maxRegistryResponseMiB })
+	child.send({ ...listUpgradesOptions, maxGithubRequests, limits })
 
 	// end the process and free its memory however the build ended
 	return promise.finally(() => {
@@ -113,6 +124,69 @@ export function buildUpgradeMenuInProcess({
 		clearInterval(memoryCheck)
 		child.kill("SIGKILL")
 	})
+}
+
+/**
+ * Returns the limits for an upgrade menu the site builds, with the operator's time and registry response limits.
+ */
+export function toUpgradeMenuLimits({
+	maxDurationMs,
+	maxRegistryResponseMiB,
+}: {
+	maxDurationMs: number
+	maxRegistryResponseMiB: number
+}): typeof upgradeMenuLimits & { maxDurationMs: number; maxRegistryResponseBytes: number } {
+	return { ...upgradeMenuLimits, maxDurationMs, maxRegistryResponseBytes: maxRegistryResponseMiB * mebibyte }
+}
+
+/**
+ * Returns the GitHub requests one build may send: its share of the requests left above the floor, up to the most a
+ * build sends.
+ */
+export function toUpgradeMenuRequestBudget(requestsAboveFloor: number): number {
+	return Math.min(maxUpgradeMenuRequests, Math.floor(requestsAboveFloor * upgradeMenuQuotaShare))
+}
+
+/**
+ * Wraps a request so a build sends at most its budget of GitHub API requests. The next request aborts the returned
+ * signal with the budget failure. A request GitHub answers unchanged does not count.
+ */
+export function toBudgetedRequest({
+	request,
+	maxGithubRequests,
+}: {
+	request: typeof fetch
+	maxGithubRequests: number
+}): { request: typeof fetch; signal: AbortSignal } {
+	// count GitHub API requests and abort the menu once it spends its budget
+	const budget = new AbortController()
+	let sentCount = 0
+	const budgetedRequest = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		const url = new URL(input instanceof Request ? input.url : input)
+		if (url.origin !== "https://api.github.com") {
+			return request(input, init)
+		}
+
+		// stop the build at the first request past its budget
+		if (sentCount >= maxGithubRequests) {
+			budget.abort(new InspectionError(githubBudgetCode, toGithubBudgetMessage(maxGithubRequests)))
+			throw budget.signal.reason
+		}
+		sentCount++
+
+		// give back a request GitHub answered unchanged
+		const response = await request(input, init)
+		if (response.status === 304) {
+			sentCount--
+		}
+		return response
+	}
+	return { request: budgetedRequest as typeof fetch, signal: budget.signal }
+}
+
+function toGithubBudgetMessage(maxGithubRequests: number): string {
+	const count = maxGithubRequests.toLocaleString("en-US")
+	return `Reading this repository needs more than ${count} GitHub requests, the most one upgrade menu may send right now. ${upgradeMenuRetryMessage}`
 }
 
 // read the memory a process holds, from the kernel on linux and from ps elsewhere
@@ -168,10 +242,15 @@ export function toUpgradeMenuFailureMessage(error: unknown): string {
 		return `${tookTooLongMessage} ${upgradeMenuRetryMessage}`
 	}
 
+	// pass the menu's own budget message through
+	if (error.code === githubBudgetCode) {
+		return error.message
+	}
+
 	// say when GitHub's rate limit lifts without naming the server's token
 	const retryTime = Date.parse(error.retryAt ?? "")
 	if (error.code === "github-rate-limit" && !Number.isNaN(retryTime)) {
-		return `GitHub is limiting requests until ${toUtcTime(retryTime)} UTC. Try again then.`
+		return toRateLimitMessage(retryTime)
 	}
 
 	// keep the library's own next step for a repository or a commit GitHub could not serve

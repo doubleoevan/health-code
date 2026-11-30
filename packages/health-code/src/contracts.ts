@@ -1,4 +1,5 @@
 import type { AgentCapability, PatchOperation } from "./agentContracts.ts"
+import type { LimitReached } from "./limitReached.ts"
 import type { InspectionModeOptions } from "./toInspectionMode.ts"
 export type Stage = "setup" | "detect" | "registry" | "install" | "typecheck" | "tests"
 export type Evidence = {
@@ -27,6 +28,9 @@ export type Observation = {
 	findings: InstallationFinding[]
 	reason?: string
 	destinations?: string[]
+
+	// every finding past the kept limit, repeats included
+	omittedFindings?: number
 }
 
 export type TestCounts = Record<"passed" | "failed" | "skipped" | "todo", number>
@@ -48,9 +52,11 @@ export type CheckResult = (
 	| { status: "failed"; evidence: Evidence[]; failingTests: TestFailure[] }
 	| { status: "untested"; reason: string; detail?: string; evidence: Evidence[] }
 ) & {
+	// what the check skipped, the test inventory it read and the limit it reached
 	installScriptsSkipped?: true
 	inventory?: Omit<TestInventory, "cases">
 	inventoryUnavailable?: string
+	limitReached?: LimitReached
 
 	// distinguish baseline exclusions from unconfirmed failures
 	excluded?: TestFailure[]
@@ -141,7 +147,28 @@ export type Command = {
 
 // attach capture metadata to a command's evidence
 export type CommandResult = Evidence & { observationId?: string; timedOut?: boolean; placeholderVariableCount?: number }
-export type Operation = { timeoutMs: number; signal?: AbortSignal; modelCallId?: string }
+export type Operation = {
+	timeoutMs: number
+	signal?: AbortSignal
+	modelCallId?: string
+
+	// the most output the caller reads from the command
+	maxOutputBytes?: number
+}
+
+/**
+ * Reports a protected patch operation whose output passed the bytes its caller reads.
+ */
+export class PatchOutputTooLargeError extends Error {
+	constructor() {
+		super("Protected patch output passed its size limit")
+		this.name = "PatchOutputTooLargeError"
+	}
+}
+
+/**
+ * Creates, controls and deletes sandboxes for an Inspection.
+ */
 export interface SandboxProvider {
 	modelRequestSandbox?: import("./models/modelRequestSandbox.ts").ModelRequestSandbox
 	openCredentialSession?: AgentCapability
@@ -179,6 +206,11 @@ export type InspectionLimits = {
 	maxDurationMs?: number
 	maxCostUsd?: number
 	timeouts?: Partial<Record<Stage, number>>
+	maxPatchBytes?: number
+	maxWorkspaceReportBytes?: number
+
+	// start the window the Baseline sizes at defaultMs and let it grow to ceilingMs. maxDurationMs replaces both
+	sizedDurationMs?: { defaultMs?: number; ceilingMs?: number }
 }
 
 export type InspectionOptions = InspectionModeOptions & {
@@ -236,6 +268,7 @@ export interface EcosystemAdapter {
 // identify the inspected repository and its baseline
 export type InspectionReport = {
 	stoppedReason?: string
+	limitReached?: LimitReached
 	sandboxUnavailable?: boolean
 	interruptedUpgrade?: string
 

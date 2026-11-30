@@ -17,7 +17,7 @@ function github(author: string, remainingRequests?: number): typeof fetch {
 	return createFakeGithub({ repositories: { [fakeRepository]: repository }, remainingRequests }).request
 }
 
-test("target prints the upgrade a bot's pull request holds", async () => {
+test("target prints the upgrade a dependency pull request holds", async () => {
 	const output = await describeTarget([pullRequestUrl], { environment: {}, request: github("dependabot[bot]") })
 	assert.deepEqual(JSON.parse(output), {
 		pullRequest: 7,

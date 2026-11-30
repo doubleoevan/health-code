@@ -8,6 +8,7 @@ import { type GithubClient, readProperty } from "./githubClient.ts"
 const markStatusSchema = z.object({
 	state: z.enum(["success", "failure", "error"]),
 	description: z.string().max(140),
+	repairPullRequest: z.number().int().positive().optional(),
 })
 export type MarkStatus = z.infer<typeof markStatusSchema>
 
@@ -24,6 +25,7 @@ export type InspectionMark = z.infer<typeof inspectionMarkSchema>
 
 // one inspection's cost, in a reference of its own. github accepts a non-fast-forward update outside branches
 const spendRecordSchema = z.object({ usd: z.number().nonnegative() })
+const maxWeekRecords = 1000
 
 type RecordCommit = { commit: string; tree: string; record: unknown }
 // a mark to write and the commit whose tree its record reuses
@@ -105,15 +107,20 @@ async function createMark(
  * Adds up the recorded cost of every inspection in the ISO week that holds the given time.
  */
 export async function readWeekSpend(client: GithubClient, now: number): Promise<number> {
-	// ponytail: read the first 100 records of a week. page through them if a week holds more inspections
-	const listed = await client.get(`/git/matching-refs/${spendPrefix}/${toIsoWeek(now)}/?per_page=100`)
-	if (listed.status !== 200 || !Array.isArray(listed.body)) {
-		throw toStateError(listed.status)
+	// github answers every matching reference at once, so a week past the bound fails closed
+	const weekReferences = await client.get(`/git/matching-refs/${spendPrefix}/${toIsoWeek(now)}/`)
+	if (weekReferences.status !== 200 || !Array.isArray(weekReferences.body)) {
+		throw toStateError(weekReferences.status)
+	}
+	if (weekReferences.body.length > maxWeekRecords) {
+		throw new UserError(
+			`The week holds more than ${maxWeekRecords} spend records. The workflow stops instead of counting part of them.`,
+		)
 	}
 
 	// read each record's commit and add its cost
 	let totalUsd = 0
-	for (const reference of listed.body) {
+	for (const reference of weekReferences.body) {
 		const commit = readProperty(reference, "object", "sha")
 		const response = await client.get(`/git/commits/${commit}`)
 		const record = spendRecordSchema.safeParse(parseJson(String(readProperty(response.body, "message") ?? "")))

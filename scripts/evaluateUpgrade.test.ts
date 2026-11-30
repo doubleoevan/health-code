@@ -4,8 +4,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
-import type { UpgradeReportV2 } from "health-code"
-import { gradeUpgrade, sourceDiff, toEvaluationModels, upgradeCaseIds, upgradeCaseSchema } from "./evaluateUpgrade.ts"
+import { readModelRoutes, type UpgradeReportV2 } from "health-code"
+import {
+	gradeUpgrade,
+	sourceDiff,
+	toEvaluationModels,
+	toTestsStepDurationsMs,
+	upgradeCaseIds,
+	upgradeCaseSchema,
+} from "./evaluateUpgrade.ts"
 import { scoreBudget } from "./scoreBudget.ts"
 
 // start each grading test with every measured check passing
@@ -85,7 +92,7 @@ test("every upgrade case matches the case schema", () => {
 		assert.equal(upgradeCaseSchema.parse(JSON.parse(text)).id, id)
 	}
 })
-test("each evaluation role uses its own configured model", () => {
+test("each evaluation role uses its own configured model with the input bound and prices CI gets", () => {
 	const models = toEvaluationModels(
 		{
 			HEALTH_CODE_MODEL_HOST: "https://api.anthropic.com",
@@ -102,10 +109,13 @@ test("each evaluation role uses its own configured model", () => {
 		typeof model === "string" ? model : model.modelId,
 	)
 	assert.deepEqual(hostIds, ["summary-model", "match-model"])
-	assert.deepEqual(
-		[models.repair.modelId, models.featureAdoption.modelId, models.repair.pricing.maxInputTokens],
-		["default-model", "adoption-model", 96000],
-	)
+	assert.deepEqual([models.repair.modelId, models.featureAdoption.modelId], ["default-model", "adoption-model"])
+
+	// check that each role gets the defaults a CI caller gets, with no evaluation override
+	const ciRoutes = readModelRoutes({ HEALTH_CODE_MODEL_HOST: "https://api.anthropic.com", HEALTH_CODE_MODEL: "x" })
+	assert.deepEqual(models.repair.pricing, ciRoutes.repair.pricing)
+	assert.equal(models.repair.effort, undefined)
+	assert.equal(models.featureMatch.pricing.maxInputTokens, 200_000)
 })
 
 test("the reference diff applies mailboxes in an isolated index", async () => {
@@ -154,49 +164,81 @@ test("the reference diff applies mailboxes in an isolated index", async () => {
 })
 
 test("default budget acceptance checks measured turns, wall time, output and charges", () => {
+	const hourMs = 3600000
 	const receipt = {
 		role: "repair" as const,
 		step: "repair",
 		modelId: "fixture",
 		durationMs: 300,
-		outputTokens: 8192,
+		outputTokens: 32_000,
 		costUsd: 0.05,
+	}
+
+	// give the evaluation the limits a CI caller gets by default
+	const limits = {
+		maxDurationMs: 4 * hourMs,
+		maxCostUsd: 60,
+		agent: {
+			repair: { maxTurns: 40, maxDurationMs: 1.5 * hourMs, maxCostUsd: 25 },
+			featureAdoption: { maxTurns: 25, maxDurationMs: 0.75 * hourMs, maxCostUsd: 10 },
+		},
 	}
 	const fixture = {
 		durationMs: 3000,
 		sandboxCostUpperBoundUsd: 0.01,
 		modelUsage: [receipt],
 		attemptDurationMs: { repair: 1000 },
-		limits: {
-			maxDurationMs: 3600000,
-			maxCostUsd: 15,
-			agent: {
-				repair: { maxTurns: 40, maxDurationMs: 1200000, maxCostUsd: 4 },
-				featureAdoption: { maxTurns: 25, maxDurationMs: 600000, maxCostUsd: 2 },
-			},
-		},
+		limits,
 	}
 
-	// accept a caller role at its output and time limits
-	const callerReceipt = { ...receipt, role: "featureMatch" as const, durationMs: 120000, outputTokens: 4096 }
+	// accept a caller role at its output and time limits, and an inspection limit the Baseline extended to its limit ceiling
+	const callerReceipt = { ...receipt, role: "featureMatch" as const, durationMs: 300000, outputTokens: 8192 }
 	assert.equal(scoreBudget({ ...fixture, modelUsage: [receipt, callerReceipt] }), true)
+	assert.equal(
+		scoreBudget({ ...fixture, durationMs: 5 * hourMs, limits: { ...limits, maxDurationMs: 6 * hourMs } }),
+		true,
+	)
 
 	// reject each budget violation independently
 	assert.equal(scoreBudget(fixture), true)
 	for (const change of [
-		{ modelUsage: [{ ...receipt, outputTokens: 8193 }] },
-		{ modelUsage: [receipt, { ...callerReceipt, outputTokens: 4097 }] },
-		{ modelUsage: [receipt, { ...callerReceipt, durationMs: 120001 }] },
-		{ modelUsage: [{ ...receipt, costUsd: 4.01 }] },
-		{ modelUsage: [{ ...receipt, costUsd: undefined, reservedUsd: 4.01 }] },
+		{ modelUsage: [{ ...receipt, outputTokens: 32_001 }] },
+		{ modelUsage: [receipt, { ...callerReceipt, outputTokens: 8193 }] },
+		{ modelUsage: [receipt, { ...callerReceipt, durationMs: 300001 }] },
+		{ modelUsage: [{ ...receipt, costUsd: 25.01 }] },
+		{ modelUsage: [{ ...receipt, costUsd: undefined, reservedUsd: 25.01 }] },
 		{ modelUsage: [{ ...receipt, outputTokens: undefined }] },
 		{ modelUsage: Array.from({ length: 41 }, () => receipt) },
-		{ durationMs: 3600001 },
-		{ attemptDurationMs: { repair: 1200001 } },
+		{ durationMs: 4 * hourMs + 1 },
+		{ attemptDurationMs: { repair: 1.5 * hourMs + 1 } },
 		{ attemptDurationMs: {} },
-		{ sandboxCostUpperBoundUsd: 14.96 },
-		{ limits: { ...fixture.limits, maxCostUsd: 16 } },
+		{ sandboxCostUpperBoundUsd: 59.96 },
+		{ limits: { ...limits, maxCostUsd: 61 } },
+		{ limits: { ...limits, maxDurationMs: 6 * hourMs + 1 } },
+		{ limits: { ...limits, maxDurationMs: 4 * hourMs - 1 } },
 	]) {
 		assert.equal(scoreBudget({ ...fixture, ...change }), false)
 	}
 })
+
+test("the evaluation output records each tests step's duration, including a second Baseline run", () => {
+	const toStepEvents = ({
+		stepId,
+		label,
+		durationMs,
+	}: StepEventsOptions): Parameters<typeof toTestsStepDurationsMs>[0] => [
+		{ type: "step.started", stepId, label },
+		{ type: "step.finished", stepId, durationMs },
+	]
+
+	// time an install and two tests steps, and list only the tests steps
+	const timeline = [
+		...toStepEvents({ stepId: "1", label: "install", durationMs: 5 }),
+		...toStepEvents({ stepId: "2", label: "tests", durationMs: 900 }),
+		...toStepEvents({ stepId: "3", label: "tests", durationMs: 870 }),
+	]
+	assert.deepEqual(toTestsStepDurationsMs(timeline), [900, 870])
+})
+
+// the step a test timeline starts and finishes
+type StepEventsOptions = { stepId: string; label: string; durationMs: number }

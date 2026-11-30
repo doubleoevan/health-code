@@ -3,8 +3,11 @@ import type { PackageManager } from "../contracts.ts"
 import { parseYaml } from "../parseYaml.ts"
 import { readOwnProperty } from "../readOwnProperty.ts"
 
-// the locked version of one dependency, looked up by workspace directory, name and declared range
-type VersionLookup = (directory: string, name: string, range: string) => unknown
+// the locked version of one dependency and the raw lockfile entry it was read from
+export type LockedEntry = { version: unknown; entry: unknown }
+
+// the locked entry of one dependency, looked up by workspace directory, name and declared range
+type VersionLookup = (directory: string, name: string, range: string) => LockedEntry | undefined
 
 type VersionLookupOptions = {
 	manager: PackageManager
@@ -63,15 +66,13 @@ function toNpmLookup(lock: unknown): VersionLookup {
 		for (let depth = ancestors.length; depth > 0; depth--) {
 			const entry = readOwnProperty(packages, `${ancestors.slice(0, depth).join("/")}/node_modules/${name}`)
 			if (entry !== undefined) {
-				return readOwnProperty(entry, "version")
+				return { version: readOwnProperty(entry, "version"), entry }
 			}
 		}
 
 		// fall back to the root entry, then to an older lockfile's dependency tree
-		return readOwnProperty(
-			readOwnProperty(packages, `node_modules/${name}`) ?? readOwnProperty(dependencies, name),
-			"version",
-		)
+		const entry = readOwnProperty(packages, `node_modules/${name}`) ?? readOwnProperty(dependencies, name)
+		return entry === undefined ? undefined : { version: readOwnProperty(entry, "version"), entry }
 	}
 }
 
@@ -98,7 +99,10 @@ function toPnpmLookup(lock: unknown, sections: readonly string[]): VersionLookup
 
 			// strip peer dependency qualifiers from the locked version
 			if (lockedEntry) {
-				return String(readOwnProperty(lockedEntry, "version") ?? lockedEntry).split("(")[0]
+				return {
+					version: String(readOwnProperty(lockedEntry, "version") ?? lockedEntry).split("(")[0],
+					entry: lockedEntry,
+				}
 			}
 		}
 	}
@@ -163,7 +167,7 @@ function toBunLookup(lock: unknown): VersionLookup {
 		const workspaceName = readOwnProperty(readOwnProperty(workspaces, directory), "name")
 		const entry = readOwnProperty(packages, `${workspaceName}/${name}`) ?? readOwnProperty(packages, name)
 		const resolution: unknown = Array.isArray(entry) ? entry[0] : undefined
-		return typeof resolution === "string" ? resolution.slice(name.length + 1) : undefined
+		return typeof resolution === "string" ? { version: resolution.slice(name.length + 1), entry } : undefined
 	}
 }
 
@@ -172,15 +176,19 @@ function toDescriptorLookup(lockfileText: string): VersionLookup {
 	const lock: unknown = lockfileText.includes("__metadata:")
 		? parseYaml(lockfileText)
 		: parseClassicLock(lockfileText).object
-	const lockedVersions = new Map<string, unknown>()
+	const lockedEntries = new Map<string, unknown>()
 	for (const [key, entry] of Object.entries(typeof lock === "object" && lock !== null ? lock : {})) {
 		for (const descriptor of key.split(", ")) {
 			// keep the first entry that names a descriptor
-			if (!lockedVersions.has(descriptor)) {
-				lockedVersions.set(descriptor, readOwnProperty(entry, "version"))
+			if (!lockedEntries.has(descriptor)) {
+				lockedEntries.set(descriptor, entry)
 			}
 		}
 	}
-	return (_directory, name, range) =>
-		lockedVersions.get(`${name}@${range}`) ?? lockedVersions.get(`${name}@npm:${range}`)
+
+	// look up the declared range, then the same range written with the npm protocol
+	return (_directory, name, range) => {
+		const entry = lockedEntries.get(`${name}@${range}`) ?? lockedEntries.get(`${name}@npm:${range}`)
+		return entry === undefined ? undefined : { version: readOwnProperty(entry, "version"), entry }
+	}
 }

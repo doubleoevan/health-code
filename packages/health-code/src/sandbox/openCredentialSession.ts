@@ -1,12 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises"
 import { z } from "zod"
 import type { CredentialSession, ModelReply, ModelRoute } from "../agentContracts.ts"
-import { bounded, checkOperation } from "../collectEvents.ts"
+import { bounded, checkOperation } from "../boundOperation.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
-import { agentOutputTokens } from "../models/modelBudget.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { credentialProbePrompt } from "../readPrompt.ts"
 import { confirmNetworkPolicy, registryHosts } from "./networkPolicy.ts"
 import { checked, providerRequest, type Runtime, remainingOperation } from "./requestRuntime.ts"
+import { maxModelReplyBytes } from "./sendSandboxModelRequest.ts"
 import { credentialTarget, setCredentialBinding } from "./setCredentialBinding.ts"
 
 type Options = {
@@ -71,7 +72,7 @@ export async function openCredentialSession(options: Options): Promise<Credentia
 			checkOperation(signal)
 			await providerRequest(runtime.egress.setPolicy({ mode: "allowlist", allowedHosts: [...hosts], deniedHosts: [] }))
 			checkOperation(signal)
-			confirmNetworkPolicy(hosts, await providerRequest(runtime.egress.get()))
+			confirmNetworkPolicy(hosts, await providerRequest(runtime.refreshInfo().then((info) => info.egressPolicy)))
 		}, operation)
 	}
 	async function invoke(
@@ -107,7 +108,7 @@ export async function openCredentialSession(options: Options): Promise<Credentia
 						denyOnly,
 					}),
 					timeoutSecs: Math.max(1, Math.ceil(operation.timeoutMs / 1000)),
-					maxOutputBytes: 65536,
+					maxOutputBytes: maxModelReplyBytes,
 				},
 			)
 			if (result.exitCode !== 0 || result.stdoutTruncated) {
@@ -197,7 +198,7 @@ export async function openCredentialSession(options: Options): Promise<Credentia
 		bound = await setCredentialBinding({ ...bindingOptions, signal: remaining().signal })
 		await awaitGateway(remaining(), true)
 	} catch (error) {
-		await destroy(cleanupEnd, Math.min(30000, options.operation.timeoutMs))
+		await destroy(cleanupEnd, Math.min(builtInLimits.sandboxCloseMs, options.operation.timeoutMs))
 		throw error
 	}
 	async function readReply(prompt: string, output: number, operation: Operation): Promise<ModelReply> {
@@ -225,7 +226,7 @@ export async function openCredentialSession(options: Options): Promise<Credentia
 			if (!verified || closed) {
 				throw new InspectionError("credential-binding", "Verified model binding required")
 			}
-			return readReply(prompt, agentOutputTokens, operation)
+			return readReply(prompt, builtInLimits.agentReplyTokens, operation)
 		},
 		close,
 	}

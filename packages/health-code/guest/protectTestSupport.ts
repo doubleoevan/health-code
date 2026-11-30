@@ -4,6 +4,7 @@ import { isPackagePath } from "../src/patches/isPackagePath.ts"
 import { isSyntax, parseStatements, readPropertyName, type Syntax } from "../src/patches/readSyntax.ts"
 import { createTestAliasResolver } from "./createTestAliasResolver.ts"
 import { compareAliases, readViteAliases, type ViteAlias } from "./readViteAliases.ts"
+import { resolveTestCommand } from "./resolveTestCommand.ts"
 
 const moduleSuffixes = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cjs", ".cts"]
 const sourceFile = /\.[cm]?[jt]sx?$/
@@ -284,7 +285,10 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 		collectCommand(file, text)
 	}
 	function collectCommand(file: string, text: string): void {
-		const command: string = JSON.parse(text).scripts?.test ?? ""
+		// read the flags in the test script and in the runner command it resolves to
+		const scripts = JSON.parse(text).scripts
+		const testCommand = resolveTestCommand(scripts)
+		const command = [scripts?.test ?? "", testCommand.kind === "runner" ? testCommand.command : ""].join(" ")
 
 		// locate configuration paths passed on the command line
 		for (const match of command.matchAll(/(?:^|\s)(?:--config|-c|--preload|--require)(?:=|\s+)([^\s]+)/g)) {

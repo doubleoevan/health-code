@@ -31,38 +31,44 @@ test("live inspections forward all four model roles, limits, credentials and eve
 	// check both anonymous and authenticated release lookups
 	for (const githubToken of [undefined, "example-github-token"]) {
 		let called = false
-		const source = createLiveSource({ ...environment, GITHUB_TOKEN: githubToken }, async (options) => {
-			called = true
-			expect(options.repositoryUrl).toBe(repositoryUrl)
-			expect(options.githubToken).toBe(githubToken)
-			expect(options.limits).toEqual({
-				maxUpgrades: 1,
-				maxCostUsd: 3,
-				maxDurationMs: 420000,
-				agent: { repair: { maxCostUsd: 2 }, featureAdoption: { maxCostUsd: 1 } },
-			})
+		const source = createLiveSource(
+			{ ...environment, GITHUB_TOKEN: githubToken },
+			{
+				inspect: async (options) => {
+					called = true
+					expect(options.repositoryUrl).toBe(repositoryUrl)
+					expect(options.githubToken).toBe(githubToken)
+					expect(options.limits).toEqual({
+						maxUpgrades: 1,
+						maxCostUsd: 3,
+						sizedDurationMs: { defaultMs: 420000, ceilingMs: 14_400_000 },
+						timeouts: {},
+						agent: { repair: { maxCostUsd: 10 }, featureAdoption: { maxCostUsd: 5 } },
+					})
 
-			// verify the same configured model reaches each role
-			const { releaseSummary, featureMatch, repair, featureAdoption } = options.models
-			expect([
-				releaseSummary.model.modelId,
-				featureMatch.model.modelId,
-				repair.modelId,
-				featureAdoption.modelId,
-			]).toEqual(Array(4).fill(environment.HEALTH_CODE_MODEL))
-			for (const route of [repair, featureAdoption]) {
-				expect(route).toMatchObject({ protocol: "openai-compatible", baseUrl: "https://models.example.com/v1" })
-				expect(route.credential.name).toBe(toModelSecretName("https://models.example.com"))
-				expect(JSON.stringify(route)).not.toContain(environment.MODEL_API_KEY)
-			}
+					// verify the same configured model reaches each role
+					const { releaseSummary, featureMatch, repair, featureAdoption } = options.models
+					expect([
+						releaseSummary.model.modelId,
+						featureMatch.model.modelId,
+						repair.modelId,
+						featureAdoption.modelId,
+					]).toEqual(Array(4).fill(environment.HEALTH_CODE_MODEL))
+					for (const route of [repair, featureAdoption]) {
+						expect(route).toMatchObject({ protocol: "openai-compatible", baseUrl: "https://models.example.com/v1" })
+						expect(route.credential.name).toBe(toModelSecretName("https://models.example.com"))
+						expect(JSON.stringify(route)).not.toContain(environment.MODEL_API_KEY)
+					}
 
-			// emit recorded evidence through the public callback
-			const event = output.report.timeline[0]
-			if (event) {
-				await options.onEvent?.(event)
-			}
-			return output.report
-		})
+					// emit recorded evidence through the public callback
+					const event = output.report.timeline[0]
+					if (event) {
+						await options.onEvent?.(event)
+					}
+					return output.report
+				},
+			},
+		)
 
 		// verify the live source forwards the event to its caller
 		let events = 0
@@ -100,19 +106,21 @@ test("admitted workers forward the current ceilings and the immutable revision",
 		HEALTH_CODE_ADOPTION_COST_USD: "0.5",
 	})
 
-	const source = createLiveSource(environment, async (options) => {
-		expect(options.revision).toBe(output.report.repository.commit)
-		for (const route of [options.models.repair, options.models.featureAdoption]) {
-			expect(route.modelId).toBe("example-model")
-			expect(route.pricing).toMatchObject({ inputUsdPerMillion: 3, outputUsdPerMillion: 16 })
-		}
+	const source = createLiveSource(environment, {
+		inspect: async (options) => {
+			expect(options.revision).toBe(output.report.repository.commit)
+			for (const route of [options.models.repair, options.models.featureAdoption]) {
+				expect(route.modelId).toBe("example-model")
+				expect(route.pricing).toMatchObject({ inputUsdPerMillion: 3, outputUsdPerMillion: 16 })
+			}
 
-		// Preserve the hosted ceilings on a selected upgrade.
-		expect(options.limits?.maxCostUsd).toBe(4)
-		expect(options.limits?.maxUpgrades).toBe(1)
-		expect(options.limits?.agent?.repair?.maxCostUsd).toBe(1.5)
-		expect(options.limits?.agent?.featureAdoption?.maxCostUsd).toBe(0.5)
-		return output.report
+			// preserve the hosted ceilings on a selected upgrade
+			expect(options.limits?.maxCostUsd).toBe(4)
+			expect(options.limits?.maxUpgrades).toBe(1)
+			expect(options.limits?.agent?.repair?.maxCostUsd).toBe(1.5)
+			expect(options.limits?.agent?.featureAdoption?.maxCostUsd).toBe(0.5)
+			return output.report
+		},
 	})
 
 	await source.inspect(repositoryUrl, () => {}, {
@@ -138,7 +146,7 @@ test("an unavailable sandbox quote stops an inspection before it allocates a run
 			...modelSettings,
 			HEALTH_CODE_DEPLOYMENT: "fixture",
 		},
-		(options) => inspectRepository({ ...options, sandboxProvider }),
+		{ inspect: (options) => inspectRepository({ ...options, sandboxProvider }) },
 	)
 	await expect(source.inspect(repositoryUrl, () => {})).rejects.toThrow(/price bound/)
 	expect(allocated).toBe(false)
@@ -243,7 +251,7 @@ test("large raw output is fetched only when the licensed detail is opened", asyn
 	// expose live output while the license found at the start stands
 	store.saveInspectedLicense(id, "MIT")
 	expect(await (await app.request(path)).text()).toBe(text)
-	expect(JSON.stringify(store.publicEvents(id, 0))).not.toContain("Output withheld")
+	expect(JSON.stringify(store.publicEvents(id, 0))).not.toContain("Output hidden")
 	store.saveInspectedLicense(id, null)
 	expect((await app.request(path)).status).toBe(404)
 
@@ -353,7 +361,7 @@ test("a hosted retry runs a fresh baseline and only installs outstanding targets
 			RUNTA_TOKEN: "fixture",
 			MODEL_API_KEY: "fixture",
 		},
-		(options) => inspectRepository({ ...options, sandboxProvider: fake }),
+		{ inspect: (options) => inspectRepository({ ...options, sandboxProvider: fake }) },
 	)
 	const { report } = await source.inspect(repositoryUrl, () => {}, {
 		revision: prior.repository.commit,

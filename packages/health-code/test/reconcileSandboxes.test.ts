@@ -45,6 +45,7 @@ test("recovery deletes only orphaned deployment allocations across all inventory
 	}
 	await reconcileSandboxes({
 		deployment: "demo",
+		prefix: undefined,
 		token: "test",
 		liveInspectionIds: new Set([live]),
 		fetch: request as typeof fetch,
@@ -144,4 +145,43 @@ test("successive sweeps reclaim an undated orphan after a full lifetime of obser
 	await reconcileSandboxes({ ...options, createdBefore: observed + 1 })
 	assert.equal(deleted, true)
 	assert.equal(firstSeen.size, 0)
+})
+
+test("a finished Inspection's runtimes go at any age, and a name prefix replaces the deployment", async () => {
+	const finished = randomUUID()
+	const young = new Date().toISOString()
+	const data = [
+		{ id: randomUUID(), revision: 1, display_name: `health-code-${finished}`, created_at: young },
+		{ id: randomUUID(), revision: 1, display_name: `health-code-${finished}-relay`, created_at: young },
+		{ id: randomUUID(), revision: 1, display_name: `health-code-${randomUUID()}`, created_at: young },
+		{ id: randomUUID(), revision: 1, display_name: `hc-site-demo-${finished}`, created_at: young },
+	]
+	const removed: string[] = []
+	await reconcileSandboxes({
+		prefix: "health-code-",
+		token: "fixture",
+		liveInspectionIds: new Set(),
+		finishedInspectionIds: new Set([finished]),
+		createdBefore: Date.now() - 3600000,
+		firstSeen: new Map(),
+		fetch: async (input, init) => {
+			if (init?.method === "DELETE") {
+				removed.push(new URL(String(input)).pathname.split("/").at(-1) ?? "")
+				return new Response(null, { status: 204 })
+			}
+			return Response.json({ data, pagination: { has_more: false, next_cursor: null } })
+		},
+	})
+
+	// delete both of the finished Inspection's runtimes under the prefix and keep the young unfinished one
+	assert.deepEqual(removed, [data[0]?.id, data[1]?.id])
+
+	// reject a prefix beside a deployment, or one outside the name grammar
+	const fetch = async (): Promise<Response> => assert.fail("no request")
+	for (const names of [{ prefix: "health-code-", deployment: "demo" }, { prefix: "Health/" }]) {
+		await assert.rejects(
+			reconcileSandboxes({ ...names, token: "fixture", liveInspectionIds: new Set(), fetch }),
+			/prefix/,
+		)
+	}
 })

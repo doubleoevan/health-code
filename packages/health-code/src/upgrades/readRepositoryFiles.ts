@@ -1,6 +1,7 @@
 import { InspectionError, type PackageManager } from "../contracts.ts"
+import { limitSettings, mebibyte } from "../limitSettings.ts"
 import { forEachConcurrently } from "./forEachConcurrently.ts"
-import { mebibyte, ResponseTooLargeError, readBoundedJson, readBoundedText } from "./readBoundedJson.ts"
+import { ResponseTooLargeError, readBoundedJson, readBoundedText } from "./readBoundedJson.ts"
 import {
 	detectionReasons,
 	isIgnoredProjectName,
@@ -27,20 +28,25 @@ export class UnreadableRepositoryError extends Error {
 	}
 }
 
-export type RepositoryFileLimits = { maxWorkspaces: number; maxLockfileBytes: number; maxTotalBytes: number }
+export type RepositoryFileLimits = {
+	maxWorkspaces: number
+	maxManifestBytes: number
+	maxLockfileBytes: number
+	maxTotalBytes: number
+}
 
 export const defaultRepositoryFileLimits: RepositoryFileLimits = {
-	maxWorkspaces: 200,
-	maxLockfileBytes: 16 * mebibyte,
-	maxTotalBytes: 32 * mebibyte,
+	maxWorkspaces: limitSettings.workspaces.defaultValue,
+	maxManifestBytes: limitSettings.manifestSize.defaultValue,
+	maxLockfileBytes: limitSettings.lockfileSize.defaultValue,
+	maxTotalBytes: limitSettings.totalSize.defaultValue,
 }
 
 // the committed files read at one commit and the package manager they select
 export type RepositoryFiles = LockedDependenciesOptions & { manager: PackageManager }
 
-// the fixed bounds on the tree, a manifest and a configuration file
+// the fixed bounds on the tree and a configuration file
 const maxTreeBytes = 8 * mebibyte
-const maxManifestBytes = mebibyte
 const maxConfigurationBytes = 256 * 1024
 const fileConcurrency = 6
 
@@ -87,7 +93,9 @@ export async function resolveRepositoryCommit(session: GithubSession, revision?:
 	}
 
 	// accept only a full commit id
-	const commit = (await readBody({ session, body: readBoundedText(response, 64) })).trim()
+	const commit = (
+		await readBody({ session, body: readBoundedText(response, { maxBytes: 64, progress: session }) })
+	).trim()
 	if (!isGitObjectId(commit)) {
 		throw new InspectionError("github-unavailable", "GitHub returned an invalid commit. Try again.")
 	}
@@ -109,7 +117,7 @@ export async function readRepositoryFiles({
 	for (const path of ["package.json", workspaceFile]) {
 		const entry = readRootEntry(tree, path)
 		if (entry) {
-			files.set(path, await readBlob(session, { path, entry, maxBytes: maxManifestBytes }))
+			files.set(path, await readBlob(session, { path, entry, maxBytes: limits.maxManifestBytes }))
 		}
 	}
 
@@ -147,7 +155,10 @@ async function requirePublicRepository(session: GithubSession): Promise<void> {
 	}
 
 	// reject a repository that is not public
-	const repository = (await readBody({ session, body: readBoundedJson(response, mebibyte) })) as {
+	const repository = (await readBody({
+		session,
+		body: readBoundedJson(response, { maxBytes: mebibyte, progress: session }),
+	})) as {
 		private?: unknown
 		visibility?: unknown
 	} | null
@@ -178,7 +189,7 @@ async function readTree({ session, commit, isRevisionSupplied }: TreeRequest): P
 	// treat a tree past the bound as truncated
 	const treeBody = (await readBody({
 		session,
-		body: readBoundedJson(response, maxTreeBytes),
+		body: readBoundedJson(response, { maxBytes: maxTreeBytes, progress: session }),
 		toSizeError: toTruncatedTreeError,
 	})) as { truncated?: unknown; tree?: unknown } | null
 	if (treeBody?.truncated === true) {
@@ -296,7 +307,10 @@ function planFiles({
 
 	// give each kind of file its size bound
 	const wantedFiles: [string, number][] = [
-		...workspaceDirectories.map((directory): [string, number] => [`${directory}/package.json`, maxManifestBytes]),
+		...workspaceDirectories.map((directory): [string, number] => [
+			`${directory}/package.json`,
+			limits.maxManifestBytes,
+		]),
 		[lockfileName, limits.maxLockfileBytes],
 		...configurationFiles[manager].map((name): [string, number] => [name, maxConfigurationBytes]),
 	]
@@ -355,7 +369,7 @@ async function readBlob(session: GithubSession, { path, entry, maxBytes }: Plann
 	// enforce the bound again on the bytes that arrive
 	return readBody({
 		session,
-		body: readBoundedText(response, maxBytes),
+		body: readBoundedText(response, { maxBytes, progress: session }),
 		toSizeError: () =>
 			toLimitError({
 				observed: `The file ${toPrintablePath(path)} is larger than expected`,
@@ -379,7 +393,7 @@ async function readBody<Body>({
 	} catch (error) {
 		// name the deadline or the cancellation that ended the read
 		if (session.signal.aborted) {
-			throw toAbortError(session.signal)
+			throw toAbortError(session)
 		}
 
 		// report a body over its bound, or an answer that could not be read

@@ -72,7 +72,7 @@ test("a named version that is not eligible fails before any sandbox and names th
 
 			// check that the message names the eligible versions and nothing is written
 			assert.match(toFailureMessage(failure), message)
-			assert.deepEqual(await readdir(output), [])
+			assert.deepEqual(await readdir(output), ["inspection-spend.json"])
 		} finally {
 			restore()
 			await rm(output, { recursive: true, force: true })
@@ -126,7 +126,7 @@ test("a named version inside the minimum release age fails before any sandbox an
 			toFailureMessage(failure),
 			`widget 1.3.0 is newer than this repository's minimum release age of 1 day allows. It was published at ${toMinute(publishedAt)} UTC. It becomes eligible at ${toMinute(publishedAt + 86_400_000)} UTC. Eligible versions: 1.2.1. (invalid-upgrade)`,
 		)
-		assert.deepEqual(await readdir(output), [])
+		assert.deepEqual(await readdir(output), ["inspection-spend.json"])
 	} finally {
 		await rm(output, { recursive: true, force: true })
 	}
@@ -138,8 +138,8 @@ test("a check with nothing to upgrade allocates no sandbox and clears the earlie
 		assert.equal(result.isComplete, true)
 		assert.equal(result.sandboxCount, 0)
 
-		// check that only the menu remains in the output folder
-		assert.deepEqual(result.files, ["upgrade-menu.json"])
+		// check that only the menu and a spend file that counts nothing remain in the output folder
+		assert.deepEqual(result.files, ["inspection-spend.json", "upgrade-menu.json"])
 		assert.match(result.lines.at(-1) ?? "", /^No eligible upgrade at [0-9a-f]{40}\.$/)
 	} finally {
 		await rm(result.output, { recursive: true, force: true })
@@ -167,7 +167,7 @@ test("a menu with an issue leaves eligibility unknown and the check incomplete",
 		// check that the command prints the issue and saves the menu
 		assert.equal(isComplete, false)
 		assert.match(lines.at(-1) ?? "", /^Couldn’t list available upgrades/)
-		assert.deepEqual(await readdir(output), ["upgrade-menu.json"])
+		assert.deepEqual(await readdir(output), ["inspection-spend.json", "upgrade-menu.json"])
 	} finally {
 		restore()
 		await rm(output, { recursive: true, force: true })

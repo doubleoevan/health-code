@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -11,12 +11,11 @@ import {
 	toHeadCommit,
 	withWorkflowEvent,
 } from "../fixtures/fakeRepositoryApi.ts"
-import { createGithubClient } from "./githubClient.ts"
+import { createFakeGithubClient, now } from "../fixtures/runPullRequestSteps.ts"
 import { addWeekSpend, claimMark, writeMark } from "./inspectionMarks.ts"
-import type { Decision } from "./pullRequestSettings.ts"
+import { type Decision, readDecision } from "./pullRequestSettings.ts"
 import { selectPullRequest, writeDecision } from "./selectPullRequest.ts"
 
-const now = Date.parse("2026-11-27T12:00:00Z")
 const majorPull = { to: "2.0.0" }
 const minorPull = { to: "1.3.0" }
 
@@ -54,10 +53,6 @@ function failedRunEvent(pullRequest = 7, run: object = {}): { name: string; payl
 function setChecks(api: FakeRepositoryApi, head: Record<string, string>, base: Record<string, string>): void {
 	api.checks.set(toHeadCommit(7), head)
 	api.checks.set(baseCommit, base)
-}
-
-function client(api: FakeRepositoryApi): ReturnType<typeof createGithubClient> {
-	return createGithubClient({ repository: fakeRepository, request: api.request })
 }
 
 test("a major starts an inspection when the pull request opens", async () => {
@@ -172,7 +167,7 @@ test("a marked version starts nothing again, except for a person who asks", asyn
 	api.permissions.set("maintainer", "write")
 	setChecks(api, { test: "failure" }, { test: "success" })
 	const mark = { dependency: "widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
-	assert.equal(await claimMark(client(api), { mark, baseCommit }), true)
+	assert.equal(await claimMark(createFakeGithubClient(api), { mark, baseCommit }), true)
 
 	// a second red CI and a rebase find the mark
 	assert.match(JSON.stringify(await select(api, failedRunEvent())), /already inspected/)
@@ -180,26 +175,29 @@ test("a marked version starts nothing again, except for a person who asks", asyn
 	assert.equal((await select(api, labeledEvent("health-code", "maintainer"))).outcome, "inspect")
 
 	// a finished mark is copied to a new head without an inspection
-	await writeMark(client(api), { mark: { ...mark, status: { state: "success", description: "Fixed" } }, baseCommit })
+	await writeMark(createFakeGithubClient(api), {
+		mark: { ...mark, status: { state: "success", description: "Fixed" } },
+		baseCommit,
+	})
 	const copied = await select(api, pullRequestEvent("synchronize"))
 	assert.deepEqual([copied.outcome, "note" in copied && copied.note], ["report", "status-copy"])
 
 	// another pull request for the same version gets no copy of that result
-	await writeMark(client(api), {
+	await writeMark(createFakeGithubClient(api), {
 		mark: { ...mark, pullRequest: 8, status: { state: "success", description: "Fixed" } },
 		baseCommit,
 	})
 	assert.match(JSON.stringify(await select(api, pullRequestEvent("synchronize"))), /already inspected/)
 })
 
-test("the week's cap stops every path and a new week starts from zero", async () => {
+test("the weekly cost cap stops every path and a new week starts from zero", async () => {
 	const api = createFakeRepositoryApi({ 7: majorPull })
-	await addWeekSpend(client(api), { usd: 26, baseCommit, now })
+	await addWeekSpend(createFakeGithubClient(api), { usd: 151, baseCommit, now })
 	const capped = await select(api, pullRequestEvent("opened"))
 	assert.deepEqual([capped.outcome, "note" in capped && capped.note], ["report", "cap"])
 
 	// a higher cap and a later week both let the inspection start
-	const raised = await select(api, pullRequestEvent("opened"), { HEALTH_CODE_WEEKLY_CAP_USD: "50" })
+	const raised = await select(api, pullRequestEvent("opened"), { HEALTH_CODE_WEEKLY_CAP_USD: "200" })
 	assert.equal(raised.outcome, "inspect")
 	const nextWeek = now + 7 * 86_400_000
 	const later = await select(api, pullRequestEvent("opened"), {}, nextWeek)
@@ -228,4 +226,82 @@ test("the outputs and the summary hold no text from the pull request", async () 
 	} finally {
 		await rm(folder, { recursive: true, force: true })
 	}
+})
+
+test("red CI reads every page of the check runs and of the run's pull requests", async () => {
+	const api = createFakeRepositoryApi({ 7: minorPull })
+	const passing = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`check-${index}`, "success"]))
+	setChecks(api, { ...passing, test: "failure" }, { test: "success" })
+
+	// list 100 other pull requests for the head before the run's own
+	const otherHead = { sha: toHeadCommit(7), repo: { full_name: "someone/fork" } }
+	api.commitPullRequests.push(
+		...Array.from({ length: 100 }, (_, index) => ({ number: 1000 + index, state: "open", head: otherHead })),
+	)
+	const red = await select(api, failedRunEvent())
+	assert.deepEqual([red.outcome, "pullRequest" in red && red.pullRequest], ["inspect", 7])
+})
+
+test("the cap reads empty as $150 and uses zero as given", async () => {
+	const api = createFakeRepositoryApi({ 7: majorPull })
+	await addWeekSpend(createFakeGithubClient(api), { usd: 149, baseCommit, now })
+	const empty = await select(api, pullRequestEvent("opened"), { HEALTH_CODE_WEEKLY_CAP_USD: "" })
+	assert.equal(empty.outcome, "inspect")
+
+	// a zero cap stops the first inspection of the week
+	const zero = await select(createFakeRepositoryApi({ 7: majorPull }), pullRequestEvent("opened"), {
+		HEALTH_CODE_WEEKLY_CAP_USD: "0",
+	})
+	assert.deepEqual([zero.outcome, "note" in zero && zero.note], ["report", "cap"])
+})
+
+test("each limit input outside its range stops the select step with the settings reader's message", async () => {
+	const outOfRange = [
+		["HEALTH_CODE_MAX_COST_USD", "501", /HEALTH_CODE_MAX_COST_USD to a number from 0 to 500/],
+		["HEALTH_CODE_MAX_MINUTES", "361", /HEALTH_CODE_MAX_MINUTES to a number from 0 to 360/],
+		["HEALTH_CODE_INSTALL_MINUTES", "181", /HEALTH_CODE_INSTALL_MINUTES to a number from 0 to 180/],
+		["HEALTH_CODE_TYPECHECK_MINUTES", "x", /HEALTH_CODE_TYPECHECK_MINUTES to a number/],
+		["HEALTH_CODE_TESTS_MINUTES", "181", /HEALTH_CODE_TESTS_MINUTES to a number from 0 to 180/],
+		["HEALTH_CODE_SANDBOX_VCPUS", "17", /HEALTH_CODE_SANDBOX_VCPUS to a number from 2 to 16/],
+		["HEALTH_CODE_SANDBOX_MEMORY_GIB", "65", /HEALTH_CODE_SANDBOX_MEMORY_GIB to a number from 4 to 64/],
+		[
+			"HEALTH_CODE_TIMEOUT_MINUTES",
+			"351",
+			/HEALTH_CODE_TIMEOUT_MINUTES to a number from 0 to 350: the job time limit is at most 350 minutes/,
+		],
+	] as const
+	for (const [setting, value, message] of outOfRange) {
+		await assert.rejects(
+			select(createFakeRepositoryApi({ 7: majorPull }), pullRequestEvent("opened"), { [setting]: value }),
+			message,
+		)
+	}
+})
+
+test("a failed run whose pull request listing fails stops the select step and names the status", async () => {
+	const api = createFakeRepositoryApi({ 7: majorPull })
+	const request = api.request
+	api.request = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+		/\/commits\/[0-9a-f]+\/pulls/.test(String(input))
+			? new Response("unavailable", { status: 502 })
+			: request(input, init)) as typeof fetch
+	await assert.rejects(select(api, failedRunEvent()), {
+		message: "GitHub answered 502 to the pull requests of a commit. Run the job again.",
+	})
+})
+
+test("a decision accepts a locked build version and rejects a shell command in it", () => {
+	const decision = (from: string): NodeJS.ProcessEnv => ({
+		HEALTH_CODE_DECISION: JSON.stringify({
+			outcome: "inspect",
+			startPath: "major",
+			pullRequest: 7,
+			headCommit: toHeadCommit(7),
+			baseCommit,
+			upgrade: { dependency: "widget", from, to: "2.0.0" },
+			movedWith: [],
+		}),
+	})
+	assert.equal(readDecision(decision("1.2.3-rc.1+build.5")).outcome, "inspect")
+	assert.throws(() => readDecision(decision("1.2.3 && x")), /holds no decision/)
 })

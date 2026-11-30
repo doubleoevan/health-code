@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { readFile, rm, writeFile } from "node:fs/promises"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
 import {
+	builtInLimits,
 	createSandboxProvider,
 	isModelRequestSandboxName,
 	type ModelRequestSandbox,
@@ -11,19 +12,12 @@ import {
 } from "health-code"
 
 import { z } from "zod"
+import { readExitedRecords, toOwnerRecordPath, writeOwnerRecord } from "./ownerRecords.ts"
 import { modelRequestSandboxCleanupError, sandboxOperation } from "./probeModelRequestSandbox.ts"
+import { recordOwnedRuntimes } from "./recordOwnedRuntimes.ts"
 import { UserError } from "./userError.ts"
 
 export type PersonalProvider = SandboxProvider & { modelRequestSandbox: ModelRequestSandbox }
-
-function isDead(pid: number): boolean {
-	try {
-		process.kill(pid, 0)
-		return false
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ESRCH"
-	}
-}
 
 const ownerRoot = (): string => join(homedir(), ".health-code", "relay-owners")
 
@@ -48,7 +42,7 @@ export async function organizationFolder({
 		const response = await request("https://api.runta.com/v2/model-providers", {
 			headers: { authorization: `Bearer ${token}` },
 			redirect: "error",
-			signal: sandboxOperation({ end, cap: 10000 }).signal,
+			signal: sandboxOperation({ end, cap: builtInLimits.controlCallMs }).signal,
 		})
 		if (!response.ok) {
 			await response.body?.cancel()
@@ -74,7 +68,7 @@ export async function organizationFolder({
 	}
 }
 
-// name why Runta refused the request
+// name why Runta rejected the request
 function toUnavailableReason(status: number): SandboxUnavailableError["reason"] {
 	if (status === 401) {
 		return "authentication"
@@ -82,11 +76,18 @@ function toUnavailableReason(status: number): SandboxUnavailableError["reason"] 
 	return status === 403 ? "permission" : "unavailable"
 }
 
+// the account token, the recovery deadline and the repository sandbox size
+type PersonalProviderOptions = { token: string; end?: number; size?: { vcpus?: number; memoryMib?: number } }
+
 /**
- * Creates a Sandbox Provider after reclaiming Model Request Sandboxs left by exited processes.
+ * Creates a Sandbox Provider after reclaiming the runtimes exited processes left and the account's stale ones.
  */
-export async function personalProvider(token: string, end = Date.now() + 120000): Promise<PersonalProvider> {
-	const provider = createSandboxProvider({ token })
+export async function personalProvider({
+	token,
+	end = Date.now() + builtInLimits.recoveryMs,
+	size = {},
+}: PersonalProviderOptions): Promise<PersonalProvider> {
+	const provider = createSandboxProvider({ token, ...size })
 	const modelRequestSandbox = provider.modelRequestSandbox
 	if (!modelRequestSandbox) {
 		throw new UserError("Model request sandbox unavailable. Try again.")
@@ -95,7 +96,10 @@ export async function personalProvider(token: string, end = Date.now() + 120000)
 	// Resolve ownership before inspecting any local record.
 	const folder = await organizationFolder({ token, end })
 	await recoverModelRequestSandboxes({ modelRequestSandbox, folder, end })
-	return Object.assign(provider, { modelRequestSandbox: recordOwnership(modelRequestSandbox, folder) })
+
+	// reclaim repository runtimes and record each new one and each model request sandbox
+	const ownedProvider = await recordOwnedRuntimes({ provider, token, folder })
+	return { ...ownedProvider, modelRequestSandbox: recordOwnership(modelRequestSandbox, folder) }
 }
 
 type RecoverModelRequestSandboxesOptions = { modelRequestSandbox: ModelRequestSandbox; folder: string; end?: number }
@@ -106,31 +110,11 @@ type RecoverModelRequestSandboxesOptions = { modelRequestSandbox: ModelRequestSa
 export async function recoverModelRequestSandboxes({
 	modelRequestSandbox,
 	folder,
-	end = Date.now() + 120000,
+	end = Date.now() + builtInLimits.recoveryMs,
 }: RecoverModelRequestSandboxesOptions): Promise<void> {
+	// read only the records of exited local owners that name a model request sandbox
 	const unresolved: string[] = []
-	await mkdir(folder, { recursive: true, mode: 0o700 })
-	for (const entry of await readdir(folder, { withFileTypes: true })) {
-		if (!entry.isFile()) {
-			continue
-		}
-
-		// Interpret only regular files created by a local owner.
-		const file = entry.name
-		const [owner, name, ...extra] = file.split(".")
-		if (
-			// Require both the dead process ID and the complete reserved runtime name.
-			!owner ||
-			!name ||
-			extra.length ||
-			// Ignore malformed records before probing a local PID.
-			!/^[1-9]\d{0,9}$/.test(owner) ||
-			!isModelRequestSandboxName(name) ||
-			!isDead(Number(owner))
-		) {
-			continue
-		}
-
+	for (const { runtimeName: name, file } of await readExitedRecords(folder, isModelRequestSandboxName)) {
 		// Keep uncertain records for the next startup. A reused PID protects the live owner.
 		try {
 			const phase = await readFile(join(folder, file), "utf8").catch((error) => {
@@ -145,7 +129,7 @@ export async function recoverModelRequestSandboxes({
 				continue
 			}
 			await modelRequestSandbox.close(name, {
-				...sandboxOperation({ end, cap: 30000 }),
+				...sandboxOperation({ end, cap: builtInLimits.sandboxCloseMs }),
 				creationPending: phase !== "ready",
 			})
 
@@ -170,7 +154,7 @@ export function recordOwnership(modelRequestSandbox: ModelRequestSandbox, folder
 		if (!isModelRequestSandboxName(name)) {
 			throw new Error("Invalid model request sandbox identity")
 		}
-		return join(folder, `${process.pid}.${name}`)
+		return toOwnerRecordPath({ folder, runtimeName: name })
 	}
 
 	// Tie cleanup to the exclusive record created by this provider instance.
@@ -184,9 +168,7 @@ export function recordOwnership(modelRequestSandbox: ModelRequestSandbox, folder
 			}
 
 			// Publish the durable intent before dispatching the create request.
-			const record = mkdir(folder, { recursive: true, mode: 0o700 }).then(() =>
-				writeFile(path, "", { mode: 0o600, flag: "wx" }),
-			)
+			const record = writeOwnerRecord(path)
 			registered.set(name, record)
 			await record
 			operation.signal?.throwIfAborted()
@@ -206,7 +188,7 @@ export function recordOwnership(modelRequestSandbox: ModelRequestSandbox, folder
 			}
 			await modelRequestSandbox.close(name, operation)
 
-			// Retire the private journal entry after remote deletion succeeds.
+			// Retire the private ownership record after remote deletion succeeds.
 			await rm(file(name), { force: true })
 			registered.delete(name)
 		},

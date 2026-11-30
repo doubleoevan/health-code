@@ -2,6 +2,7 @@ import { matchesGlob } from "node:path"
 import { major, minor, valid } from "semver"
 import { parse as toml } from "smol-toml"
 import type { PackageManager } from "../contracts.ts"
+import { guestFailureReasons } from "../guestFailureReasons.ts"
 import { parseYaml } from "../parseYaml.ts"
 import { readOwnProperty } from "../readOwnProperty.ts"
 import { isBoundedGlob, maxGlobPatterns } from "./isBoundedGlob.ts"
@@ -45,7 +46,7 @@ export function isExcluded(name: string, age: ReleaseAge): boolean {
  */
 export function toReleaseAge(publishedBefore: number, excluded: unknown): ReleaseAge {
 	if (!Number.isFinite(publishedBefore)) {
-		throw new Error("Unsupported minimum release age")
+		throw new Error(guestFailureReasons.unsupportedReleaseAge)
 	}
 	const names = Array.isArray(excluded) ? excluded.slice(0, maxGlobPatterns) : []
 	return { publishedBefore, excluded: names.filter(isBoundedGlob) }
@@ -141,7 +142,7 @@ function readBunSetting(bunfig: string | undefined): ReleaseAgeSetting | undefin
 	// reject a value that is not a number of seconds
 	const minutes = Number(seconds) / 60
 	if (!Number.isFinite(minutes)) {
-		throw new Error("Unsupported minimum release age")
+		throw new Error(guestFailureReasons.unsupportedReleaseAge)
 	}
 	return { minutes, excluded: install?.minimumReleaseAgeExcludes, source: "bunfig.toml" }
 }

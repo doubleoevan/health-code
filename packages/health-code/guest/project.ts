@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
+import { limitSettings } from "../src/limitSettings.ts"
 import { checkRegistryTarget, type TargetCheck } from "../src/upgrades/checkUpgradeTarget.ts"
 import { fetchRegistryVersions, isPackageName } from "../src/upgrades/fetchRegistryVersions.ts"
 import {
@@ -14,15 +16,24 @@ import { measureTests } from "./measureTests.ts"
 import { readLifecycleHookSignatures, readPatchVerificationInputs } from "./readPatchVerificationInputs.ts"
 import { readManifest } from "./readProjectFiles.ts"
 import { readReleaseAge } from "./readReleaseAge.ts"
-import { readTestReport, reporterArguments, reporterEnvironment, reportPath } from "./readTestReport.ts"
+import { readTestReport, reportPath } from "./readTestReport.ts"
 import { installedBytes, readChangelog, readUsage } from "./readUsage.ts"
 import { removeOutdatedLockfileEntries } from "./removeOutdatedLockfileEntries.ts"
+import { type ResolvedTestCommand, resolveTestCommand } from "./resolveTestCommand.ts"
+import {
+	hasBinaries,
+	readTestHooks,
+	resolveWorkspaceTests,
+	runRootCommands,
+	runTestScript,
+	runWorkspaceTests,
+} from "./runTestScripts.ts"
 
 function execute(argv: string[], environment: NodeJS.ProcessEnv = {}): number {
 	// require an executable before starting a child process
 	const [file, ...args] = argv
 	if (!file) {
-		throw new Error("Missing command")
+		throw new Error(guestFailureReasons.missingCommand)
 	}
 	const result = spawnSync(file, args, { stdio: "inherit", env: { ...process.env, ...environment } })
 	return result.status ?? 1
@@ -92,21 +103,64 @@ function installYarn(changed: boolean, skipsScripts: boolean): number {
 	return execute(["yarn", "install", ...frozen, ...scripts])
 }
 
+type TestsOptions = { isProtectedReport: boolean; maxWorkspaceReportBytes: number }
+
 // prepare a reporter path for the project's test script
-function tests(protectedReport = false): number {
-	const manifest = readManifest(".")
-	const manager = detectPackageManager(manifest)
-	const script = manifest.scripts?.test ?? ""
+async function tests({ isProtectedReport, maxWorkspaceReportBytes }: TestsOptions): Promise<number> {
+	const command = readResolvedTestCommand()
 	mkdirSync(".health-code", { recursive: true })
-	if (!protectedReport) {
+	if (!isProtectedReport) {
 		rmSync(reportPath, { force: true })
 	}
 
-	// pass the reporter through the package manager or the environment
-	const path = protectedReport ? "/inspection-report" : reportPath
-	const args = reporterArguments(script, path)
-	const argv = [manager, "run", "test", ...(manager === "npm" && args.length ? ["--"] : []), ...args]
-	return execute(argv, reporterEnvironment(script, path))
+	// write a protected report inside the folder the test capture mounts
+	const path = isProtectedReport ? "/inspection-report/report" : reportPath
+
+	// run the root test script unless it is a workspace runner every workspace's script can stand in for
+	const workspaces = command.kind === "workspaces" ? resolveWorkspaceTests() : undefined
+	if (command.kind !== "workspaces" || !workspaces) {
+		return runTestScript({ command, path })
+	}
+
+	// run the root pretest and the commands chained before the workspace runner, then each workspace's own test script
+	// in place of the runner
+	const { pretestCommand, posttestCommand } = readTestHooks(".")
+	const precedingScript = [pretestCommand, command.precedingScript].filter(Boolean).join(" && ")
+	const precedingStatus = precedingScript ? runRootCommands(precedingScript) : 0
+	if (precedingStatus !== 0) {
+		return precedingStatus
+	}
+
+	// run the root posttest after workspace tests that passed, as the package manager does
+	const testStatus = await runWorkspaceTests({ workspaces, path, maxWorkspaceReportBytes })
+	return testStatus === 0 && posttestCommand ? runRootCommands(posttestCommand) : testStatus
+}
+
+// read the report limit each workspace gets, or its default when the host passes none
+function readWorkspaceReportBytes(args: string[]): number {
+	const prefix = "--workspace-report-bytes="
+	const text = args.find((argument) => argument.startsWith(prefix))?.slice(prefix.length)
+
+	// take the default when the flag is absent
+	const { defaultValue, floor = 0, ceiling } = limitSettings.workspaceReportSize
+	const maxWorkspaceReportBytes = text === undefined ? defaultValue : Number(text)
+
+	// reject a value the host's own limit check would reject
+	const isInRange = maxWorkspaceReportBytes >= floor && maxWorkspaceReportBytes <= ceiling
+	if (!Number.isSafeInteger(maxWorkspaceReportBytes) || !isInRange) {
+		throw new Error(guestFailureReasons.invalidTestCapture)
+	}
+	return maxWorkspaceReportBytes
+}
+
+// read the root test script. read a script run outside its package manager by its exit status without
+// node_modules/.bin, as under Yarn PnP
+function readResolvedTestCommand(): ResolvedTestCommand {
+	const command = resolveTestCommand(readManifest(".").scripts)
+	const isPipeWithoutBinaries = command.kind === "runner" && command.scriptWithoutPipe && !hasBinaries()
+	const isChainWithoutBinaries = command.kind === "workspaces" && command.precedingScript && !hasBinaries()
+	const isExitOnlyWorkspaces = command.kind === "workspaces" && !resolveWorkspaceTests()
+	return isPipeWithoutBinaries || isChainWithoutBinaries || isExitOnlyWorkspaces ? { kind: "exit" } : command
 }
 
 function discoverVersions(args: string[]): ReturnType<typeof fetchRegistryVersions> {
@@ -125,7 +179,7 @@ async function checkTarget([name = "", to = "", ...lockedVersions]: string[]): P
 	const releaseAge = readReleaseAge(detectPackageManager(readManifest(".")))
 	const check = await checkRegistryTarget({ dependency: name, to, lockedVersions, registry: { releaseAge } })
 	if (check === "invalid-name") {
-		throw new Error("Invalid package name")
+		throw new Error(guestFailureReasons.invalidPackageName)
 	}
 
 	// report a registry that sent no record as unavailable
@@ -162,7 +216,7 @@ async function main(): Promise<void> {
 		case "usage": {
 			// validate the dependency before looking up package evidence
 			if (!args[0] || !isPackageName(args[0])) {
-				throw new Error("Invalid package name")
+				throw new Error(guestFailureReasons.invalidPackageName)
 			}
 			console.log(JSON.stringify(action === "usage" ? readUsage(args[0]) : readChangelog(args[0])))
 			break
@@ -213,23 +267,25 @@ async function main(): Promise<void> {
 
 		// capture test evidence with the supervisor-selected reporter
 		case "capture-tests":
-			process.exitCode = measureTests(args[0] ?? "", args.slice(1))
+			process.exitCode = await measureTests(args[0] ?? "", args.slice(1))
 			break
-		case "tests":
-			process.exitCode = tests(args[0] === "--inventory")
+		case "tests": {
+			const maxWorkspaceReportBytes = readWorkspaceReportBytes(args)
+			process.exitCode = await tests({ isProtectedReport: args[0] === "--inventory", maxWorkspaceReportBytes })
 			break
+		}
 
 		// read the test results for the selected runner
 		case "report":
-			console.log(JSON.stringify(readTestReport(readManifest(".").scripts?.test ?? "", args[0] === "--protected")))
+			console.log(JSON.stringify(readTestReport(readResolvedTestCommand(), args[0] === "--protected")))
 			break
 		default:
-			throw new Error("Unknown project command")
+			throw new Error(guestFailureReasons.unknownProjectCommand)
 	}
 }
 
 // send command errors to stderr and signal failure
 main().catch((error: unknown) => {
-	console.error(error instanceof Error ? error.message : "Project command failed")
+	console.error(error instanceof Error ? error.message : guestFailureReasons.projectCommandFailed)
 	process.exitCode = 1
 })

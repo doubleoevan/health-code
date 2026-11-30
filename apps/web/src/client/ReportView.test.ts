@@ -132,9 +132,9 @@ test("server HTML renders each Verdict, license decision, evidence and preview b
 	}
 
 	// render the same evidence without a publication license
-	const withheld = store.enqueue(repository)
-	store.finish(withheld, publishReport(output, null))
-	const html = await (await app.request(`/r/${withheld}`)).text()
+	const unlicensed = store.enqueue(repository)
+	store.finish(unlicensed, publishReport(output, null))
+	const html = await (await app.request(`/r/${unlicensed}`)).text()
 	expect(html).toContain("Findings only")
 	expect(html).not.toContain(upgrade.patches[0]?.prompt ?? "Upgrade prompt for your coding agent")
 	expect(html).not.toContain("/patches/")
@@ -217,9 +217,9 @@ test("the summary names the outcome and whether a patch is available", async () 
 	const incomplete = { ...card, upgrades: [{ ...tested, verdict: "Untested" as const }] }
 	expect(toSummary(incomplete)).toBe("No patch. The health inspector couldn’t finish testing this upgrade.")
 
-	// Point to CI when a working patch is withheld for its license.
-	const withheld = { ...card, license: null, upgrades: [{ ...tested, verdict: "Fixed" as const }] }
-	expect(toSummary(withheld)).toBe(
+	// Point to CI when a working patch is hidden for its license.
+	const unlicensed = { ...card, license: null, upgrades: [{ ...tested, verdict: "Fixed" as const }] }
+	expect(toSummary(unlicensed)).toBe(
 		"A tested patch works but can’t be shown here because GitHub found no confirmed open-source license. Run Health Code in CI to get the patch.",
 	)
 
@@ -418,4 +418,39 @@ test("the upgrade prompt links public commits, saved patches and the npm release
 		expect(prompt).toContain(`href="${href}"`)
 	}
 	store.database.close()
+})
+
+test("an unlicensed report hides failing test names on its page and in its data, and a licensed one shows them", async () => {
+	// fail one upgraded test with a name from the repository
+	const output = await replay.inspect(repository, () => {})
+	const upgrade = output.report.upgrades[0]
+	if (!upgrade) {
+		throw new Error("The fixture requires an upgrade")
+	}
+	const failingTests = [{ file: "widget.test.ts", name: "renders the private widget", workspace: "." }]
+	const counts = { passed: 4, failed: 1, skipped: 0, todo: 0 }
+	upgrade.tests = { status: "failed", evidence: [], failingTests, inventory: { counts, testFileErrors: [] } }
+
+	// publish the report without and with a verified license
+	const store = new InspectionStore(":memory:")
+	const app = site(store)
+	try {
+		for (const license of [null, "MIT"]) {
+			const id = store.enqueue(repository)
+			store.finish(id, publishReport(output, license))
+			const html = await (await app.request(`/r/${id}`)).text()
+			const data = JSON.stringify(store.snapshot(id)?.card)
+
+			// keep the counts either way and show the name only with the license
+			for (const body of [html, data]) {
+				expect(body).toContain("4 passed, 1 failed, 0 skipped, 0 todo")
+
+				// show the failing name only with a license
+				expect(body.includes("renders the private widget")).toBe(license !== null)
+				expect(body.includes("Failing test names hidden")).toBe(license === null)
+			}
+		}
+	} finally {
+		store.database.close()
+	}
 })

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
+import { guestBundles } from "../buildLibrary.ts"
 import { InspectionError, readPackageFileDigests } from "../src/index.ts"
 import { type PackageFile, packageFiles, readPackageFile } from "../src/readPackageFile.ts"
 
@@ -18,11 +19,8 @@ test("the package file list names every prompt template and Guest bundle the pac
 	const promptFiles = readdirSync(new URL("prompts/", packageRoot)).filter((name) => name !== "AGENTS.md")
 	assert.deepEqual(listedPrompts, promptFiles.map((name) => `prompts/${name}`).sort())
 
-	// compare with the Guest bundles the build script writes
-	const { scripts } = JSON.parse(readFileSync(new URL("package.json", packageRoot), "utf8")) as {
-		scripts: { build: string }
-	}
-	const builtBundles = [...scripts.build.matchAll(/--outfile=(dist\/[^\s&]+)/g)].map((match) => match[1])
+	// compare with the Guest bundles the build writes
+	const builtBundles = guestBundles.map(([, file]) => `dist/${file}`)
 	assert.deepEqual(listedBundles, builtBundles.sort())
 	assert.ok(packageFiles.includes("package.json"))
 })

@@ -35,9 +35,13 @@ export function createLocalSiteRuntime(environment: NodeJS.ProcessEnv): SiteRunt
 		.slice(0, 11)
 
 	// Use personal credentials only for a live inspection.
+	const store = new InspectionStore(databasePath)
 	const source = replay
 		? createReplaySource()
-		: createLiveSource({ ...environment, HEALTH_CODE_DEPLOYMENT: `local${deploymentSuffix}` })
-	const inspections = new Inspections(new InspectionStore(databasePath), source)
+		: createLiveSource(
+				{ ...environment, HEALTH_CODE_DEPLOYMENT: `local${deploymentSuffix}` },
+				{ githubReads: store.githubReads },
+			)
+	const inspections = new Inspections(store, source)
 	return { port, origin, replay, inspections }
 }

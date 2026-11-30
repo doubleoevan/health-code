@@ -18,7 +18,21 @@ export function report(names: string[]): FixtureCommand {
 		}),
 	)
 }
-export function scripts(baseline: string[], upgraded: string[], repeated: string[]): FixtureCommand[] {
+/**
+ * Replays the Baseline and one Upgrade Check, each failing the named cases: `baseline` and `baselineRepeated` on the
+ * Baseline's two test runs, `upgraded` and `repeated` on the Upgrade Check's.
+ */
+export function scripts({
+	baseline = [],
+	upgraded = [],
+	repeated = [],
+	baselineRepeated = baseline,
+}: {
+	baseline?: string[]
+	upgraded?: string[]
+	repeated?: string[]
+	baselineRepeated?: string[]
+} = {}): FixtureCommand[] {
 	const transcript = JSON.parse(
 		readFileSync(new URL("./fixtures/recorded/pnpm/transcript.json", import.meta.url), "utf8"),
 	)
@@ -31,6 +45,9 @@ export function scripts(baseline: string[], upgraded: string[], repeated: string
 		command(["typecheck", "build"]),
 		command(["tests"], "", Number(!!baseline.length)),
 		report(baseline),
+
+		// run failed Baseline tests a second time before the upgrade
+		...(baseline.length ? [command(["tests"], "", Number(!!baselineRepeated.length)), report(baselineRepeated)] : []),
 		command(["install", "widget", "1.3.0"]),
 		command(["typecheck", "build"]),
 		command(["tests"], "", Number(!!upgraded.length)),
@@ -38,7 +55,8 @@ export function scripts(baseline: string[], upgraded: string[], repeated: string
 	]
 
 	// append a confirmation run only for newly failing cases
-	if (upgraded.some((name) => !baseline.includes(name))) {
+	const confirmedBaselineFailures = baseline.filter((name) => baselineRepeated.includes(name))
+	if (upgraded.some((name) => !confirmedBaselineFailures.includes(name))) {
 		steps.push(
 			command(["install", "widget", "1.3.0"]),
 			command(["typecheck", "build"]),

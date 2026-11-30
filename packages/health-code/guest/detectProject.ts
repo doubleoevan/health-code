@@ -4,6 +4,8 @@ import { join } from "node:path"
 import { applyEdits, parse as jsonc, modify } from "jsonc-parser/lib/esm/main.js"
 import { valid } from "semver"
 import type { PackageManager, Project, ToolName } from "../src/contracts.ts"
+import { guestFailureReasons } from "../src/guestFailureReasons.ts"
+import { builtInLimits } from "../src/limitSettings.ts"
 import { applyManifestChanges } from "../src/patches/applyManifestChanges.ts"
 import { bumpManifest } from "../src/patches/bumpManifest.ts"
 import { toToolName } from "../src/sandbox/packageManagerVersions.ts"
@@ -25,7 +27,7 @@ export function detectProject(): Project {
 	const rootManifest = readManifest(".")
 	const lockedDependencies = readLockedDependencies(readLockedDependenciesFiles(files, rootManifest))
 	const { manager } = lockedDependencies
-	const version = execFileSync(manager, ["--version"], { encoding: "utf8", timeout: 10000 }).trim()
+	const version = execFileSync(manager, ["--version"], { encoding: "utf8", timeout: builtInLimits.guestReadMs }).trim()
 
 	// scan the names of the environment variables the project reads
 	const skipped = new Set(lockedDependencies.skipped)
@@ -122,7 +124,7 @@ function envNames(files: string[], skipped: Set<string>): string[] {
 
 		// bound the cumulative environment scan
 		if (scanned > 32 * 1024 * 1024) {
-			throw new Error("Environment scan exceeds limits")
+			throw new Error(guestFailureReasons.environmentScanLimit)
 		}
 		const text = readText(file)
 		recordNames(text, file, names, skipped)
@@ -163,7 +165,7 @@ function recordNames(text: string, file: string, names: Set<string>, skipped: Se
 export function bumpDependency(name: string, target: string): void {
 	// require a concrete target version for the manifest change
 	if (!valid(target)) {
-		throw new Error("Invalid target version")
+		throw new Error(guestFailureReasons.invalidTargetVersion)
 	}
 
 	// update each workspace that declares the dependency

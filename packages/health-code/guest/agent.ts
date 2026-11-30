@@ -4,7 +4,11 @@ import { createAnthropic } from "@ai-sdk/anthropic"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { generateText, tool } from "ai"
 import type { ModelRoute } from "../src/agentContracts.ts"
+import { builtInLimits } from "../src/limitSettings.ts"
 import { decision } from "../src/patches/proposeEdits.ts"
+
+// the largest model reply body one Guest model call reads
+const maxModelReplyBytes = 8 * 1024 * 1024
 
 type Input = {
 	// describe the model route and request payload
@@ -173,11 +177,11 @@ function requestModel(url: string, headers: Headers, body: unknown): Response {
 		"--proto",
 		"=https",
 		"--connect-timeout",
-		"8",
+		String(builtInLimits.agentConnectMs / 1000),
 		"--max-time",
-		body === "{}" ? "10" : "110",
+		String((body === "{}" ? builtInLimits.modelProbeMs : builtInLimits.agentCallMs) / 1000),
 		"--max-filesize",
-		"2097152",
+		String(maxModelReplyBytes),
 		"--write-out",
 		"\n%{http_code}",
 		"--data-binary",
@@ -191,8 +195,8 @@ function requestModel(url: string, headers: Headers, body: unknown): Response {
 	const curl = spawnSync("/usr/bin/curl", [...args, "--", url], {
 		encoding: "utf8",
 		input: body,
-		maxBuffer: 2 * 1024 * 1024,
-		timeout: 115000,
+		maxBuffer: maxModelReplyBytes + 64,
+		timeout: builtInLimits.agentProcessMs,
 	})
 	if (curl.status !== 0) {
 		throw new Error("Model transport unavailable")

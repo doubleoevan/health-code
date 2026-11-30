@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util"
+import { limitSettings, readLimitValues } from "health-code"
 import { readConfiguration } from "./readConfiguration.ts"
 export type LaunchLimits = {
 	dailyVisitorInspections: number
@@ -22,9 +23,32 @@ export type LaunchLimits = {
 	maxUpgradeMenuMemoryMiB: number
 }
 
-// the response and memory limits of an upgrade menu build that fit a 512 MB container
-export const defaultMaxUpgradeMenuResponseMiB = 16
-export const defaultMaxUpgradeMenuMemoryMiB = 320
+// the response and memory limits of an upgrade menu build when the settings hold none
+export const defaultMaxUpgradeMenuResponseMiB = limitSettings.siteMenuResponseSize.defaultValue
+export const defaultMaxUpgradeMenuMemoryMiB = limitSettings.siteMenuMemory.defaultValue
+
+// the site's spend and size limits, each read with its default and limit ceiling
+const siteLimitNames = [
+	"siteDailyCost",
+	"siteRepositorySize",
+	"siteInspectionCost",
+	"siteRepairCost",
+	"siteAdoptionCost",
+	"siteMenuResponseSize",
+	"siteMenuMemory",
+] as const
+
+// the settings a refreshed limits snapshot must hold. the others take their defaults when it leaves them out
+export const requiredLimitSettings = [
+	"DAILY_DEMO_LIMIT",
+	"CONCURRENCY",
+	"DAILY_COST_USD",
+	"MAX_REPO_MIB",
+	"MAX_UPGRADES",
+	"MAX_COST_USD",
+	"REPAIR_COST_USD",
+	"ADOPTION_COST_USD",
+].map((name) => `HEALTH_CODE_${name}`)
 
 export function toLaunchLimits(environment: Record<string, string | undefined>): LaunchLimits {
 	function number(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
@@ -38,20 +62,21 @@ export function toLaunchLimits(environment: Record<string, string | undefined>):
 	}
 
 	// Validate the complete replacement before exposing it to admission.
+	const site = readLimitValues(environment, siteLimitNames)
 	const limits = {
 		dailyVisitorInspections: number("DAILY_DEMO_LIMIT", 10),
 		concurrency: number("CONCURRENCY", 2),
-		dailyMicros: Math.floor(number("DAILY_COST_USD", 10) * 1e6),
-		maxSizeKiB: number("MAX_REPO_MIB", 100) * 1024,
+		dailyMicros: Math.floor(site.siteDailyCost * 1e6),
+		maxSizeKiB: site.siteRepositorySize * 1024,
 		maxUpgrades: number("MAX_UPGRADES", 2, 5),
-		maxCostUsd: number("MAX_COST_USD", 5, 5),
-		repairUsd: number("REPAIR_COST_USD", 2, 2),
-		adoptionUsd: number("ADOPTION_COST_USD", 1, 1),
+		maxCostUsd: site.siteInspectionCost,
+		repairUsd: site.siteRepairCost,
+		adoptionUsd: site.siteAdoptionCost,
 		dailyVisitorUpgradeMenus: number("DAILY_MENU_LIMIT", 30),
 		upgradeMenuConcurrency: number("MENU_CONCURRENCY", 1, 8),
 		githubQuotaFloor: number("GITHUB_QUOTA_FLOOR", 500),
-		maxUpgradeMenuResponseMiB: number("MAX_MENU_RESPONSE_MIB", defaultMaxUpgradeMenuResponseMiB, 48),
-		maxUpgradeMenuMemoryMiB: number("MAX_MENU_MEMORY_MIB", defaultMaxUpgradeMenuMemoryMiB, 4096),
+		maxUpgradeMenuResponseMiB: site.siteMenuResponseSize,
+		maxUpgradeMenuMemoryMiB: site.siteMenuMemory,
 	}
 	for (const count of [
 		limits.dailyVisitorInspections,
@@ -100,17 +125,7 @@ export class LaunchSettings {
 		const values = await readConfiguration(this.token, this.request)
 
 		// Require the entire limits snapshot before replacing the last accepted configuration.
-		const required = [
-			"DAILY_DEMO_LIMIT",
-			"CONCURRENCY",
-			"DAILY_COST_USD",
-			"MAX_REPO_MIB",
-			"MAX_UPGRADES",
-			"MAX_COST_USD",
-			"REPAIR_COST_USD",
-			"ADOPTION_COST_USD",
-		]
-		if (!required.every((key) => Object.hasOwn(values, `HEALTH_CODE_${key}`))) {
+		if (!requiredLimitSettings.every((name) => Object.hasOwn(values, name))) {
 			throw new Error("Incomplete limits configuration")
 		}
 

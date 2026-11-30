@@ -7,7 +7,9 @@ import {
 	createSandboxProvider,
 	type InspectionModels,
 	inspectRepository,
+	readInspectionLimits,
 	readModelRoutes,
+	toUsageCosts,
 	type UpgradeReportV2,
 } from "health-code"
 import { z } from "zod"
@@ -45,7 +47,6 @@ export const upgradeCaseSchema = z.object({
 		linkedDependencies: z.array(z.string()).default([]),
 		diagnosisPatterns: z.array(z.string()).default([]),
 	}),
-	memoryMib: z.union([z.literal(4096), z.literal(8192)]).optional(),
 	reference: z.object({ parent: commit, commit }).optional(),
 })
 
@@ -63,14 +64,16 @@ export async function evaluateUpgrade(upgradeCaseId: UpgradeCaseId, signal?: Abo
 	}
 
 	// inspect the exact repository revision and dependency upgrade
-	const provider = createSandboxProvider({ revision: fixture.commit, memoryMib: fixture.memoryMib })
+	const provider = createSandboxProvider({ revision: fixture.commit })
 	const started = Date.now()
+	const models = toEvaluationModels(process.env, apiKey)
 	const inspectionReport = await inspectRepository({
 		repositoryUrl: fixture.repositoryUrl,
 		signal,
 		upgrade: fixture.upgrade,
 		sandboxProvider: provider,
-		models: toEvaluationModels(process.env, apiKey),
+		models,
+		limits: readInspectionLimits(process.env),
 		onEvent(event) {
 			// show step progress and elapsed time
 			if (event.type === "step.started") {
@@ -119,9 +122,10 @@ export async function evaluateUpgrade(upgradeCaseId: UpgradeCaseId, signal?: Abo
 
 	// score model usage and sandbox time against the shared budget
 	const durationMs = Date.now() - started
-	const sandboxCostUpperBoundUsd =
-		inspectionReport.runtimeUsage?.runtimes.reduce((sum, runtime) => sum + runtime.upperBoundUsd, 0) ??
-		provider.estimateMaxCost(durationMs)
+	const runtimeUsage = inspectionReport.runtimeUsage
+	const sandboxCostUpperBoundUsd = runtimeUsage
+		? toUsageCosts(runtimeUsage).sandboxUsd
+		: provider.estimateMaxCost(durationMs)
 	const withinBudget = scoreBudget({
 		limits: inspectionReport.limits,
 		modelUsage: report.modelUsage,
@@ -177,6 +181,12 @@ export async function evaluateUpgrade(upgradeCaseId: UpgradeCaseId, signal?: Abo
 		},
 		deleted,
 		effectiveLimits: inspectionReport.limits,
+		modelPricing: {
+			releaseSummary: models.releaseSummary.pricing,
+			featureMatch: models.featureMatch.pricing,
+			repair: models.repair.pricing,
+			featureAdoption: models.featureAdoption.pricing,
+		},
 		promptVersions: inspectionReport.promptVersions,
 		commit: inspectionReport.repository.commit,
 		verdict: report.verdict,
@@ -189,6 +199,7 @@ export async function evaluateUpgrade(upgradeCaseId: UpgradeCaseId, signal?: Abo
 		modelUsage: report.modelUsage,
 		modelCostUsd: report.modelUsage.reduce((sum, item) => sum + (item.costUsd ?? item.reservedUsd ?? 0), 0),
 		durationMs,
+		testsStepDurationsMs: toTestsStepDurationsMs(inspectionReport.timeline),
 		withinBudget,
 		attemptDurationMs: report.attemptDurationMs,
 		sandboxCostUpperBoundUsd,
@@ -220,6 +231,23 @@ export async function evaluateUpgrade(upgradeCaseId: UpgradeCaseId, signal?: Abo
 	}
 }
 
+/**
+ * Lists the duration of each tests step in the Inspection's timeline, in order.
+ */
+export function toTestsStepDurationsMs(timeline: readonly StepEvent[]): number[] {
+	const testsStepIds = new Set(
+		timeline.flatMap((event) => (event.type === "step.started" && event.label === "tests" ? [event.stepId] : [])),
+	)
+	return timeline.flatMap((event) =>
+		event.type === "step.finished" && testsStepIds.has(event.stepId) && event.durationMs !== undefined
+			? [event.durationMs]
+			: [],
+	)
+}
+
+// the fields of a timeline event that place a step and time it
+type StepEvent = { type: string; stepId?: string; label?: string; durationMs?: number }
+
 // match the source location when the case names one
 function matchesExpectedLocator(report: UpgradeReportV2, fixture: z.infer<typeof upgradeCaseSchema>): boolean {
 	const { locator } = fixture.expected
@@ -230,17 +258,15 @@ function matchesExpectedLocator(report: UpgradeReportV2, fixture: z.infer<typeof
 }
 
 /**
- * Binds each role to its configured model with the evaluation's input bound.
+ * Binds each role to its configured model with the input bound and prices a CI caller gets.
  */
 export function toEvaluationModels(environment: NodeJS.ProcessEnv, apiKey: string): InspectionModels {
 	const { repair, releaseSummary, featureMatch, featureAdoption } = readModelRoutes(environment)
-	const pricing = { ...repair.pricing, maxInputTokens: 96000 }
-	const effort = "medium" as const
 	return {
-		releaseSummary: { model: createHostModel(releaseSummary, apiKey), pricing },
-		featureMatch: { model: createHostModel(featureMatch, apiKey), pricing },
-		repair: { ...repair, effort, pricing },
-		featureAdoption: { ...featureAdoption, effort, pricing },
+		releaseSummary: { model: createHostModel(releaseSummary, apiKey), pricing: releaseSummary.pricing },
+		featureMatch: { model: createHostModel(featureMatch, apiKey), pricing: featureMatch.pricing },
+		repair,
+		featureAdoption,
 	}
 }
 

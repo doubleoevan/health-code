@@ -49,3 +49,17 @@ test("guest project files allow internal links and protect files outside the pro
 		await rm(folder, { recursive: true, force: true })
 	}
 })
+
+test("a project file read reports a file past 1 MiB as truncated instead of returning its prefix", async () => {
+	// answer with the guest's extra byte, truncated at the bound the read asks for
+	let bound = 0
+	const runtime = {
+		async exec(_argv: string[], input: { maxOutputBytes: number }): Promise<Record<string, unknown>> {
+			bound = input.maxOutputBytes
+			const stdoutText = "x".repeat(Math.min(1024 * 1024 + 1, bound))
+			return { exitCode: 0, stdoutText, stderrText: "", durationMs: 0, stdoutTruncated: bound <= 1024 * 1024 }
+		},
+	} as unknown as Runtime
+	await assert.rejects(readProjectFile({ runtime, path: "large", operation: { timeoutMs: 1000 } }))
+	assert.equal(bound, 1024 * 1024)
+})

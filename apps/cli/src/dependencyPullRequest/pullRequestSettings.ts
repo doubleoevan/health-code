@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises"
-import { isExactVersion, isGitObjectId, isPackageName, pullRequestTargetReasons } from "health-code"
+import { isExactVersion, isGitObjectId, isPackageName, pullRequestTargetReasons, readLimitValues } from "health-code"
 import { z } from "zod"
 import { UserError } from "../userError.ts"
 
@@ -13,11 +13,25 @@ export type PullRequestSettings = {
 	label: string
 	hasFeaturePatches: boolean
 
-	// the week's spending cap, what a pull request gets once it is reached and the job's time limit
-	weeklyCapUsd: number
+	// the weekly cost cap, what a pull request gets once it is reached, the job's time limit and one inspection's cost limit
+	weeklyCostCapUsd: number
 	atCap: "comment" | "status"
 	timeoutMinutes: number
+	maxCostUsd: number
 }
+
+// the limits the workflow passes, each checked against its range before any mark is claimed
+const workflowLimits = [
+	"weeklyCostCap",
+	"jobTime",
+	"inspectionCost",
+	"inspectionTime",
+	"install",
+	"typecheck",
+	"tests",
+	"sandboxVcpus",
+	"sandboxMemory",
+] as const
 
 // the commit status context every step reads and writes
 export const statusContext = "health-code"
@@ -27,6 +41,9 @@ export const statusContext = "health-code"
  */
 export function readPullRequestSettings(environment: NodeJS.ProcessEnv): PullRequestSettings {
 	const read = (name: string): string => environment[`HEALTH_CODE_${name}`]?.trim() ?? ""
+
+	// read every limit and stop the job at a value outside its range
+	const limits = readLimitValues(environment, workflowLimits)
 	const redChecks = read("RED_CHECKS")
 		.split(",")
 		.flatMap((name) => (name.trim() ? [name.trim()] : []))
@@ -36,22 +53,18 @@ export function readPullRequestSettings(environment: NodeJS.ProcessEnv): PullReq
 		redChecks,
 		label: read("LABEL") || "health-code",
 		hasFeaturePatches: read("FEATURE_PATCHES") === "true",
-		weeklyCapUsd: toPositiveNumber(read("WEEKLY_CAP_USD"), 25),
+		weeklyCostCapUsd: limits.weeklyCostCap,
 		atCap: read("AT_CAP") === "status" ? "status" : "comment",
-		timeoutMinutes: toPositiveNumber(read("TIMEOUT_MINUTES"), 75),
+		timeoutMinutes: limits.jobTime / 60_000,
+		maxCostUsd: limits.inspectionCost,
 	}
-}
-
-function toPositiveNumber(text: string, fallback: number): number {
-	const value = Number(text)
-	return text && Number.isFinite(value) && value > 0 ? value : fallback
 }
 
 // the values a decision may hold, each checked again where it is read
 const commit = z.string().refine(isGitObjectId)
 const dependency = z.string().refine((name) => isPackageName(name) && !name.startsWith("-"))
 const exactVersion = z.string().refine(isExactVersion)
-const lockedVersion = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,64})?(?:\\+[0-9A-Za-z.-]{1,64})?$/)
+const lockedVersion = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?$/)
 const movedDependency = z.object({ dependency, from: lockedVersion, to: exactVersion })
 const pullRequest = z.number().int().positive()
 const startPath = z.enum(["major", "red", "asked"])

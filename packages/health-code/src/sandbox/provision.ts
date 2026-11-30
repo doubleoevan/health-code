@@ -1,5 +1,8 @@
 import { packageManagerTools, toArchivePath } from "./packageManagerVersions.ts"
 
+// the image's apt source files, read before provisioning sets the network
+export const aptSourceFiles = "/etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources"
+
 /**
  * Provisions trusted tools before repository-controlled files execute.
  */
@@ -23,8 +26,11 @@ export function provision(): string {
 		"echo 1 > /proc/sys/vm/overcommit_memory",
 		"mkdir -p /opt/health-code/bin /var/lib/health-code",
 		"export DEBIAN_FRONTEND=noninteractive",
-		"apt-get -qq update",
-		"apt-get -qq install -y bubblewrap procps strace tcpdump git curl openssl ca-certificates util-linux iproute2 slirp4netns python3-seccomp",
+
+		// Fetch the image's mirrors over HTTPS. The allowlist gateway answers plain HTTP with 403.
+		`for file in ${aptSourceFiles}; do if [ -f "$file" ]; then sed -i 's|http://|https://|g' "$file"; fi; done`,
+		"apt-get -qq -o Acquire::Retries=3 update",
+		"apt-get -qq -o Acquire::Retries=3 install -y bubblewrap procps strace tcpdump git curl openssl ca-certificates util-linux iproute2 slirp4netns python3-seccomp",
 		configureGuestNetwork,
 		...downloads,
 	].join("\n")
@@ -40,7 +46,7 @@ const nodeTool = {
 // download one tool archive, verify its hash and link its executable
 function toInstallSteps(name: string, tool: { archive: string; hash: string; bin: string }): string {
 	return [
-		`curl -fsS --max-time 75 https://registry.npmjs.org/${tool.archive} -o /tmp/hc-${name}.tgz`,
+		`curl -fsS --retry 3 --retry-connrefused --max-time 300 https://registry.npmjs.org/${tool.archive} -o /tmp/hc-${name}.tgz`,
 		`test "$(openssl dgst -sha512 -binary /tmp/hc-${name}.tgz | openssl base64 -A)" = "${tool.hash}"`,
 		`mkdir -p /opt/health-code/tools/${name}`,
 		`tar xzf /tmp/hc-${name}.tgz --strip-components=1 -C /opt/health-code/tools/${name}`,
@@ -66,7 +72,7 @@ export const packageManagerInstallScript = [
 name="$1"; package="$2"; archive="$3"; version="$4"; bin="$5"; command_name="$6"; declared_hash="$7"
 record=/tmp/hc-install-$name.json; download=/tmp/hc-install-$name.tgz; target=/opt/health-code/tools/$name-$version
 fail() { echo "hc-install:$1" >&2; exit 1; }
-curl -fsS --max-time 45 "https://registry.npmjs.org/$package" -o "$record"`,
+curl -fsS --retry 3 --retry-connrefused --max-time 120 "https://registry.npmjs.org/$package" -o "$record"`,
 
 	// read the release's status and integrity from the registry's record
 	`integrity=$(/opt/health-code/bin/node -e '
@@ -84,7 +90,7 @@ if (!/^sha512-[A-Za-z0-9+/=]+$/.test(integrity)) fail("integrity")
 process.stdout.write(integrity.slice(7))' "$record" "$version")`,
 
 	// verify the archive before anything from it is unpacked
-	`curl -fsS --max-time 120 "https://registry.npmjs.org/$archive" -o "$download"
+	`curl -fsS --retry 3 --retry-connrefused --max-time 300 "https://registry.npmjs.org/$archive" -o "$download"
 test "$(openssl dgst -sha512 -binary "$download" | openssl base64 -A)" = "$integrity" || fail integrity
 if [ -n "$declared_hash" ]; then
   test "$(openssl dgst "-\${declared_hash%%.*}" -r "$download" | cut -d" " -f1)" = "\${declared_hash#*.}" || fail hash

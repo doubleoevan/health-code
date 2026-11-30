@@ -165,7 +165,7 @@ export function Page(props: PageProps): ReactElement {
 	return (
 		<main>
 			{/* home link, inspection mode, project links and report link */}
-			<div className="mast">
+			<div className="site-header">
 				<Link href="/">
 					<svg width="40" height="40" viewBox="0 0 96 96" aria-hidden="true">
 						<path fill="none" stroke="currentColor" strokeWidth="5.3" d="m28 31-17 17 17 17m40-34 17 17-17 17" />

@@ -22,6 +22,11 @@ export class InspectionStops {
 		this.controllers.delete(id)
 	}
 
+	// list the inspections this worker is running
+	runningIds(): string[] {
+		return [...this.controllers.keys()]
+	}
+
 	isStopping(id: string): boolean {
 		return this.controllers.get(id)?.signal.aborted ?? false
 	}

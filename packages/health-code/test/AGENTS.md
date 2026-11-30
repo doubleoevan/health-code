@@ -10,11 +10,11 @@
 
 The legacy Bun fixture stores its exact lockfile bytes as Base64. The adapter test decodes them in a temporary project before invoking Bun.
 
-`controls.test.ts` covers network policy, guest environment and sandbox ownership. `inspectSandboxActivity.test.ts` covers network and filesystem attribution, including pnpm symlinks and the guest’s read-only system mount.
+`controls.test.ts` covers network policy, guest environment and sandbox ownership. `inspectSandboxActivity.test.ts` covers network and filesystem attribution, including pnpm symlinks and the guest’s read-only system mount. `nodeTests.test.ts` runs the Guest's test commands, and `workspaceAllocation.test.ts` checks each parallel workspace run's Vitest worker cap and report bound, both on the monorepo fixture in `createMonorepo.ts`.
 
 `agentControls.test.ts` checks budget admission, prompt isolation, test inventory and credential binding with fake inputs. `liveCredential.ts` performs the opt-in proof using a stored credential name.
 
-`liveCredential.ts` uses the named stored Anthropic credential for one authenticated token. Run it separately with `bun run test:credential`. The offline suite covers reservations, prompt boundaries, release intervals, test edits and the fake credential lifecycle. `guestModel.test.ts` exercises both wire protocols. `usageMap.test.ts` checks inspected usage and installed bytes. `verifyPatches.test.ts` checks verdicts and ranked adoption with the in-memory project and simulated package manager in `replayPatch.ts`. `patchHistory.test.ts` replays mailboxes with Git.
+`liveCredential.ts` uses the named stored Anthropic credential for one authenticated token. Run it separately with `bun run test:credential`. The offline suite covers reservations, prompt boundaries, release intervals, test edits and the fake credential lifecycle. `guestModel.test.ts` exercises both wire protocols. `usageMap.test.ts` checks inspected usage and installed bytes. `verifyPatches.test.ts` checks verdicts and ranked adoption with the in-memory project and simulated package manager in `replayPatch.ts`. `patchReplayFixtures.ts` holds the replay modes, their attempt limits, the original tree, the fixture repair reply and the fixture models. `patchHistory.test.ts` replays mailboxes with Git.
 
 `testInventory.test.ts` checks suite discovery and repeated case identities during final patch verification. `protectTestSupport.test.ts` covers protected test support files and mock edits.
 

@@ -10,17 +10,29 @@ function markIncomplete(result: Observation, reason = "Incomplete installation o
 	result.reason ??= reason
 }
 
-// bound the number of distinct installation findings
+// the most distinct findings one observation keeps, and the kept findings of each observation
+const maxFindings = 2000
+const seenFindings = new WeakMap<Observation, Set<string>>()
+
+// coalesce repeats of a kept finding, and count every finding past the limit without remembering it
 function addFinding(result: Observation, finding: InstallationFinding): void {
-	if (result.findings.length >= 256) {
-		markIncomplete(result, "Finding limit reached")
+	const seen = seenFindings.get(result) ?? new Set<string>()
+	seenFindings.set(result, seen)
+	const key = JSON.stringify(finding)
+	if (seen.has(key)) {
 		return
 	}
 
-	// coalesce repeated observations of the same action
-	if (!result.findings.some((existing) => JSON.stringify(existing) === JSON.stringify(finding))) {
-		result.findings.push(finding)
+	// keep the observation incomplete once a finding is left out
+	if (result.findings.length >= maxFindings) {
+		markIncomplete(result, "Finding limit reached")
+		result.omittedFindings = (result.omittedFindings ?? 0) + 1
+		return
 	}
+
+	// remember only the findings the observation keeps
+	seen.add(key)
+	result.findings.push(finding)
 }
 type DnsHistory = Map<string, Map<string, number>>
 
