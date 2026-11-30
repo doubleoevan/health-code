@@ -1,10 +1,11 @@
 import { gzipSync } from "node:zlib"
 import { bounded } from "../boundOperation.ts"
 import { InspectionError, type Operation } from "../contracts.ts"
+import { builtInLimits } from "../limitSettings.ts"
 import { packageFiles, readPackageFile } from "../readPackageFile.ts"
 import { toRepositoryUrl } from "../toRepositoryUrl.ts"
-import { confirmNetworkPolicy, toProvisioningHosts } from "./networkPolicy.ts"
-import { aptSourceFiles, checkout, provision } from "./provision.ts"
+import { confirmNetworkPolicy, registryHosts, toProvisioningHosts } from "./networkPolicy.ts"
+import { aptSourceFiles, checkout, policyProbe, provision } from "./provision.ts"
 import { checked, providerRequest, type Runtime, remainingOperation } from "./requestRuntime.ts"
 
 /**
@@ -25,6 +26,7 @@ export async function prepareRepository(options: {
 	// open the network to the image's mirrors, the npm registry and GitHub only. no repository file exists yet
 	const aptSources = await checked(runtime, ["sh", "-c", `cat ${aptSourceFiles} 2>/dev/null; true`], remaining())
 	await replacePolicy(runtime, toProvisioningHosts(aptSources), remaining())
+	await awaitPolicy(runtime, { reachable: registryHosts[0] }, remaining())
 	await checked(runtime, ["sh", "-c", provision()], remaining())
 	for (const file of packageFiles.filter((path) => path.startsWith("dist/") && path.endsWith(".mjs"))) {
 		// upload the guest bundle built into the release package
@@ -71,4 +73,20 @@ export async function replacePolicy(runtime: Runtime, hosts: readonly string[], 
 	// confirm the policy the provider reports, unless the operation ended meanwhile
 	remaining()
 	confirmNetworkPolicy(hosts, info.egressPolicy)
+}
+
+/**
+ * Waits within the operation's time until the gateway enforces a confirmed policy, by the hosts it must admit and drop.
+ */
+export async function awaitPolicy(
+	runtime: Runtime,
+	hosts: { reachable: string; refused?: string },
+	operation: Operation,
+): Promise<void> {
+	const tries = String(builtInLimits.policyWaitMs / 1000)
+	await checked(
+		runtime,
+		["sh", "-c", policyProbe, "await-policy", hosts.reachable, hosts.refused ?? "", tries],
+		operation,
+	)
 }

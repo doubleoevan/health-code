@@ -1,10 +1,14 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 import { createSandboxProvider } from "../src/sandbox/createSandboxProvider.ts"
 import { toProvisioningHosts } from "../src/sandbox/networkPolicy.ts"
 import { prepareRepository, replacePolicy } from "../src/sandbox/prepareRepository.ts"
-import { packageManagerInstallScript, provision } from "../src/sandbox/provision.ts"
+import { packageManagerInstallScript, policyProbe, provision } from "../src/sandbox/provision.ts"
 import type { Runtime } from "../src/sandbox/requestRuntime.ts"
 
 // answer the sdk and the provider's own reads with one runtime record
@@ -130,4 +134,59 @@ test("a policy change or bundle upload the provider never answers stops at the o
 			message: "Inspection interrupted",
 		},
 	)
+})
+
+test("provisioning waits for the gateway to admit the npm registry before apt runs", async () => {
+	// log each policy change and command in order
+	const events: string[] = []
+	let egressPolicy = { mode: "allowlist", allowedHosts: [] as string[], deniedHosts: [] as string[] }
+	const command = { exitCode: 0, stderrText: "", durationMs: 1, stdoutTruncated: false, stderrTruncated: false }
+	const runtime = {
+		exec: async (argv: string[]) => {
+			events.push(argv[3] === "await-policy" ? `await ${argv[4]}` : argv[2] === provision() ? "provision" : "command")
+			return { ...command, stdoutText: "deb http://archive.ubuntu.com/ubuntu noble main\n" }
+		},
+		egress: {
+			setPolicy: async (policy: typeof egressPolicy) => {
+				egressPolicy = policy
+				events.push("set policy")
+			},
+		},
+		refreshInfo: async () => ({ egressPolicy }),
+		files: { write: async () => {} },
+	} as unknown as Runtime
+	await prepareRepository({ runtime, url: "https://github.com/example/project", operation: { timeoutMs: 5000 } })
+
+	// check that the wait sits between the policy change and provisioning
+	assert.deepEqual(events.slice(0, 4), ["command", "set policy", "await registry.npmjs.org", "provision"])
+})
+
+test("the policy wait ends once the registry answers and GitHub stops answering, or fails when it never does", () => {
+	// answer each host from its own call count, and skip the real sleep
+	const bin = mkdtempSync(join(tmpdir(), "hc-policy-"))
+	writeFileSync(
+		join(bin, "curl"),
+		[
+			"#!/bin/sh",
+			'for arg; do url="$arg"; done',
+			'host=$(echo "$url" | cut -d/ -f3); count=$(($(cat "$0.$host" 2>/dev/null || echo 0) + 1)); echo "$count" > "$0.$host"',
+			'case "$host" in registry.npmjs.org) test "$count" -gt "$REGISTRY_FAILURES" ;; github.com) test "$count" -le 1 ;; esac',
+		].join("\n"),
+	)
+	writeFileSync(join(bin, "sleep"), "#!/bin/sh\n")
+	chmodSync(join(bin, "curl"), 0o755)
+	chmodSync(join(bin, "sleep"), 0o755)
+	const probe = (registryFailures: number): ReturnType<typeof spawnSync> => {
+		spawnSync("sh", ["-c", `rm -f "${bin}"/curl.*`])
+		return spawnSync("sh", ["-c", policyProbe, "await-policy", "registry.npmjs.org", "github.com", "5"], {
+			env: { PATH: `${bin}:/usr/bin:/bin`, REGISTRY_FAILURES: String(registryFailures) },
+			encoding: "utf8",
+		})
+	}
+
+	// check that the wait outlasts a lagging gateway and stops after its tries
+	assert.equal(probe(1).status, 0)
+	const stalled = probe(10)
+	assert.equal(stalled.status, 1)
+	assert.match(String(stalled.stderr), /did not take effect/)
 })

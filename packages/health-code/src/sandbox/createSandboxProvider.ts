@@ -15,7 +15,7 @@ import { toLimit } from "../readLimitSettings.ts"
 import { createModelRequestSandbox } from "./createModelRequestSandbox.ts"
 import { createSandboxDeletion } from "./createSandboxDeletion.ts"
 import { executeCommand, type Instance } from "./executeCommand.ts"
-import { confirmNetworkPolicy, validateRegistryHosts } from "./networkPolicy.ts"
+import { confirmNetworkPolicy, provisioningHosts, validateRegistryHosts } from "./networkPolicy.ts"
 import { openCredentialSession } from "./openCredentialSession.ts"
 import {
 	isExactVersion,
@@ -24,7 +24,7 @@ import {
 	toArchivePath,
 	unsupportedVersionReason,
 } from "./packageManagerVersions.ts"
-import { prepareRepository, replacePolicy } from "./prepareRepository.ts"
+import { awaitPolicy, prepareRepository, replacePolicy } from "./prepareRepository.ts"
 import { readProjectFile, writeProjectFile } from "./projectFiles.ts"
 import { packageManagerInstallFailures, packageManagerInstallScript, restore } from "./provision.ts"
 import { toSandboxPrefix } from "./reconcileSandboxes.ts"
@@ -307,6 +307,10 @@ export function connectProvider(
 				// confirm the full egress policy before unlocking repository commands
 				validateRegistryHosts(hosts)
 				await replacePolicy(instance.runtime, hosts, operation)
+
+				// wait until a registry answers and a provisioning host no longer does
+				const refused = provisioningHosts.find((host) => !hosts.includes(host))
+				await awaitPolicy(instance.runtime, { reachable: hosts[0] ?? "", refused }, operation)
 				instance.hosts = [...hosts]
 				instance.locked = true
 			} finally {

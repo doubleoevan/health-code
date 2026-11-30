@@ -126,6 +126,18 @@ if [ -e /var/lib/health-code/source/.yarnrc.yml ] || (test -f /var/lib/health-co
 printf '%s' "$actual"`,
 ].join("\n")
 
+/**
+ * Waits until a listed host answers and, when given, a host the policy dropped no longer does. The provider's gateway
+ * enforces a policy several seconds after the provider reports it.
+ */
+export const policyProbe = `set -eu
+reachable="$1"; refused="$2"; tries="$3"; i=0
+until curl -qs -o /dev/null --max-time 3 "https://$reachable/" && { test -z "$refused" || ! curl -qs -o /dev/null --max-time 3 "https://$refused/"; }; do
+  i=$((i+1))
+  test "$i" -lt "$tries" || { echo "The sandbox network policy did not take effect" >&2; exit 1; }
+  sleep 1
+done`
+
 // restore the working tree from the inspected checkout
 export const restore = [
 	`set -eu

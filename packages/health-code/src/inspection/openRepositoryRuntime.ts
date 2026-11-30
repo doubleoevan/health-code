@@ -56,7 +56,7 @@ export class RepositoryRuntime {
 		await context.step("setup", "Lock network to registries", (config) =>
 			provider.setNetworkPolicy(sandbox, registryHosts, {
 				...config,
-				timeoutMs: Math.min(builtInLimits.controlCallMs, config.timeoutMs),
+				timeoutMs: Math.min(builtInLimits.controlCallMs + builtInLimits.policyWaitMs, config.timeoutMs),
 			}),
 		)
 		await context.emit({ type: "sandbox.event", sandboxId: sandbox.id, action: "network-locked" })

@@ -23,7 +23,7 @@ An inspection SHALL use the production provider with `RUNTA_TOKEN` when the call
 
 ### Requirement: Isolate setup from repository execution
 
-The provider SHALL create the repository sandbox with no inbound access and an empty egress allowlist, and confirm that policy before any command runs. Provisioning SHALL reach only the image's package mirrors, `registry.npmjs.org` and `github.com`, through a confirmed allowlist. Before executing any repository-controlled configuration, install, test or script, it SHALL replace and confirm the complete network policy with trusted package-registry hostnames only. Repository commands SHALL have no application secrets, real control-plane credentials or usable model binding. Only isolated trusted agent inference may temporarily use the separately verified model-host policy.
+The provider SHALL create the repository sandbox with no inbound access and an empty egress allowlist, and confirm that policy before any command runs. Provisioning SHALL reach only the image's package mirrors, `registry.npmjs.org` and `github.com`, through a confirmed allowlist. After each policy change the provider SHALL wait inside the runtime until the gateway enforces it. Before executing any repository-controlled configuration, install, test or script, it SHALL replace and confirm the complete network policy with trusted package-registry hostnames only. Repository commands SHALL have no application secrets, real control-plane credentials or usable model binding. Only isolated trusted agent inference may temporarily use the separately verified model-host policy.
 
 #### Scenario: The runtime starts closed
 
@@ -34,6 +34,11 @@ The provider SHALL create the repository sandbox with no inbound access and an e
 
 - **WHEN** provisioning installs system packages, downloads the package managers and fetches the inspected commit
 - **THEN** the confirmed policy allows only the mirrors named in the image's apt sources, `registry.npmjs.org` and `github.com`
+
+#### Scenario: The gateway enforces a policy late
+
+- **WHEN** the provider reads back a new allowlist before the gateway enforces it
+- **THEN** provisioning starts only once `registry.npmjs.org` answers, and the registry lock completes only once `github.com` no longer answers
 
 #### Scenario: A provisioning download fails once
 

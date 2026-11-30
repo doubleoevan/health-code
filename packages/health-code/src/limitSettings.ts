@@ -358,8 +358,10 @@ export const builtInLimits = {
 	guestReadMs: minute,
 	observerMs: 5 * minute,
 
-	// the provider's status and policy calls, its client requests and each startup reconcile request
+	// the provider's status and policy calls, the wait for its gateway to enforce a policy, its client requests and each
+	// startup reconcile request
 	controlCallMs: 10 * second,
+	policyWaitMs: minute,
 	providerClientMs: 30 * second,
 	reconcileRequestMs: 15 * second,
 

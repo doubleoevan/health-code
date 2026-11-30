@@ -21,7 +21,7 @@ export function confirmNetworkPolicy(
 }
 
 // the hosts provisioning reaches beyond the image's package mirrors
-const provisioningHosts = ["registry.npmjs.org", "github.com"]
+export const provisioningHosts = ["registry.npmjs.org", "github.com"]
 const hostnameGrammar = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
 
 /**
