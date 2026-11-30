@@ -106,4 +106,29 @@ flowchart LR
 
 Listing upgrades reads GitHub and the npm registry in your process and needs no Runta account. Testing an upgrade runs in a Runta sandbox.
 
+### How it fits together
+
+The `health-code` library holds all inspection behavior. The CI command and the demo site call its public entry and add only what their audience needs. The CI command decides whether and what to inspect on a pull request. The library decides how the upgrade behaves.
+
+| Layer | Where | What it does |
+| --- | --- | --- |
+| GitHub wiring | [`.github/workflows/`](.github/workflows), [`action/`](action) | Starts CI on a dependency pull request. The action installs the executable after it checks the checksum and build provenance. |
+| CI command | [`apps/cli/`](apps/cli) | Runs `check`, `target`, `wait` and `setup` and the select, inspect and report steps. Owns the decision, the inspection record, the weekly cost cap, the status and the comment. |
+| Library | [`packages/health-code/src/`](packages/health-code/src) | Runs one Inspection for a repository, a dependency and a version and returns the Inspection Report. |
+| Guest | [`packages/health-code/guest/`](packages/health-code/guest) | Runs inside the sandbox beside the checkout. It installs, typechecks and tests, watches the network and files and applies the agent's edits. |
+| Demo site | [`apps/web/`](apps/web) | Puts the library behind a form, a live log and a shareable Inspection Report. |
+
+Inside the library, each folder does one job:
+
+| Folder | Job |
+| --- | --- |
+| `upgrades/` | Reads the locked dependencies through GitHub, looks up npm versions, builds the upgrade menu and reads a dependency pull request's single upgrade. Needs no sandbox. |
+| `sandbox/` | Creates the Runta sandbox, locks its network to the package registries, runs commands and deletes it. |
+| `checks/` | Runs the Baseline, the Install Check and the Upgrade Check and counts only new failures that repeat. |
+| `models/` | Sends model requests within the spend limit through the Model Request Sandbox. |
+| `patches/` | Runs Agent Attempts and turns a passing repair into a tested Patch and a Verdict. |
+| `inspection/` | Runs the Inspection end to end and always deletes the sandbox. |
+
+On the demo site, a menu of upgrades starts no sandbox. Testing one upgrade starts one sandbox for that Inspection.
+
 [MIT License](LICENSE)
