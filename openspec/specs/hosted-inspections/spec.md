@@ -186,6 +186,11 @@ The site SHALL enforce the approved challenge, daily visitor allowance, concurre
 - **WHEN** either the authenticated ingress IP digest or visitor cookie digest has reached its UTC allowance for new Inspections
 - **THEN** the response explains the allowance and reset time, and refreshing or joining a report consumes no further allowance
 
+#### Scenario: Admitted work ends before any sandbox
+
+- **WHEN** an admitted Inspection is released before paid work or settles with no model or sandbox cost
+- **THEN** it no longer counts against the visitor's daily allowance, while a pending Inspection and one that settled with a cost still count
+
 #### Scenario: Missing cost on failure
 
 - **WHEN** a worker exits before recording all measured costs

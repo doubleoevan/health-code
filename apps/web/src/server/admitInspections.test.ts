@@ -46,6 +46,40 @@ test("atomic admission shares pending work and enforces separate network and bro
 	store.database.close()
 })
 
+test("an admission that ends before any sandbox gives its daily slot back", () => {
+	const store = new InspectionStore(":memory:")
+	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "100", HEALTH_CODE_DAILY_DEMO_LIMIT: "1" })
+	const head = { repositoryId: "1", sizeKiB: 1, revision: "a".repeat(40) }
+	const identity = { visitor: "browser", network: "network" }
+
+	// admit a new upgrade test for the same visitor
+	function admit(key: string): string {
+		const now = Date.now()
+		return store.admission.admit({
+			key,
+			head,
+			now,
+			limits,
+			identity,
+			enqueue: () => store.enqueue(replayRepositoryUrl),
+		}).id
+	}
+
+	// hold the slot while the first test is pending
+	const pending = admit("one")
+	assert.throws(() => admit("two"), /allowance/)
+
+	// free it once the test settles at no cost
+	store.admission.release(pending)
+	const paid = admit("two")
+
+	// keep the slot for a test that ran a sandbox
+	const runtimes = [{ upperBoundUsd: 0.2 }]
+	store.admission.settle(paid, { totalUpperBoundUsd: 0.2, modelCostUsd: 0, modelReservedUsd: 0, runtimes })
+	assert.throws(() => admit("three"), /allowance/)
+	store.database.close()
+})
+
 test("missing receipts retain a reservation across midnight and settlement runs once", () => {
 	const store = new InspectionStore(":memory:")
 	const limits = toLaunchLimits({ HEALTH_CODE_DAILY_COST_USD: "5", HEALTH_CODE_MAX_COST_USD: "5" })

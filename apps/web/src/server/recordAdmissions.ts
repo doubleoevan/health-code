@@ -59,13 +59,16 @@ type CountVisitorRowsOptions = {
 	day: string
 }
 
+// count an admission while it is pending or once it settled with a cost, so work that ended before any sandbox gives its slot back
+const countedRows = { admissions: " AND (settled IS NULL OR settled > 0)", upgrade_menus: "" }
+
 /**
  * Returns the larger of the visitor and network row counts for the day.
  */
 export function countVisitorRows({ database, table, identity, day }: CountVisitorRowsOptions): number {
 	const counts = database
 		.query<{ v: number; n: number }, [string, string, string]>(
-			`SELECT count(*) FILTER (WHERE visitor=?) v,count(*) FILTER (WHERE network=?) n FROM ${table} WHERE day=?`,
+			`SELECT count(*) FILTER (WHERE visitor=?) v,count(*) FILTER (WHERE network=?) n FROM ${table} WHERE day=?${countedRows[table]}`,
 		)
 		.get(identity.visitor, identity.network, day)
 	return Math.max(counts?.v ?? 0, counts?.n ?? 0)
