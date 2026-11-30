@@ -5,45 +5,48 @@ import { now } from "../fixtures/runPullRequestSteps.ts"
 import { createGithubClient, type GithubClient } from "./githubClient.ts"
 import {
 	addWeekSpend,
-	claimMark,
-	readMark,
+	claimInspectionRecord,
+	readInspectionRecord,
 	readWeekSpend,
 	toIsoWeek,
-	toMarkReference,
-	writeMark,
-} from "./inspectionMarks.ts"
+	toRecordReference,
+	writeInspectionRecord,
+} from "./inspectionRecords.ts"
 
-const mark = { dependency: "@scope/widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
+const inspectionRecord = { dependency: "@scope/widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
 
 function setup(): { client: GithubClient; api: ReturnType<typeof createFakeRepositoryApi> } {
 	const api = createFakeRepositoryApi({})
 	return { api, client: createGithubClient({ repository: fakeRepository, request: api.request }) }
 }
 
-test("a mark is claimed once, finished and replaced", async () => {
+test("an inspection record is claimed once, finished and replaced", async () => {
 	const { client, api } = setup()
-	assert.equal(await readMark(client, mark), undefined)
-	assert.equal(await claimMark(client, { mark, baseCommit }), true)
-	assert.equal(await claimMark(client, { mark: { ...mark, pullRequest: 8 }, baseCommit }), false)
-	assert.deepEqual(await readMark(client, mark), mark)
+	assert.equal(await readInspectionRecord(client, inspectionRecord), undefined)
+	assert.equal(await claimInspectionRecord(client, { inspectionRecord, baseCommit }), true)
+	assert.equal(
+		await claimInspectionRecord(client, { inspectionRecord: { ...inspectionRecord, pullRequest: 8 }, baseCommit }),
+		false,
+	)
+	assert.deepEqual(await readInspectionRecord(client, inspectionRecord), inspectionRecord)
 
 	// the reference holds a digest and no part of the package name
 	const [reference] = [...api.references.keys()]
 	assert.match(reference ?? "", /^health-code\/inspections\/[0-9a-f]{64}$/)
-	assert.equal(reference, toMarkReference(mark))
+	assert.equal(reference, toRecordReference(inspectionRecord))
 
 	// a finished inspection and a later one both replace the record
-	const finished = { ...mark, status: { state: "failure" as const, description: "Can't fix" } }
-	await writeMark(client, { mark: finished, baseCommit })
-	assert.deepEqual(await readMark(client, mark), finished)
-	await writeMark(client, { mark: { ...mark, pullRequest: 9 }, baseCommit })
-	assert.equal((await readMark(client, mark))?.pullRequest, 9)
+	const finished = { ...inspectionRecord, status: { state: "failure" as const, description: "Can't fix" } }
+	await writeInspectionRecord(client, { inspectionRecord: finished, baseCommit })
+	assert.deepEqual(await readInspectionRecord(client, inspectionRecord), finished)
+	await writeInspectionRecord(client, { inspectionRecord: { ...inspectionRecord, pullRequest: 9 }, baseCommit })
+	assert.equal((await readInspectionRecord(client, inspectionRecord))?.pullRequest, 9)
 })
 
-test("another version of the same dependency has no mark", async () => {
+test("another version of the same dependency has no inspection record", async () => {
 	const { client } = setup()
-	await claimMark(client, { mark, baseCommit })
-	assert.equal(await readMark(client, { ...mark, to: "2.0.1" }), undefined)
+	await claimInspectionRecord(client, { inspectionRecord, baseCommit })
+	assert.equal(await readInspectionRecord(client, { ...inspectionRecord, to: "2.0.1" }), undefined)
 })
 
 test("the week's spend adds up and starts from zero in a new week", async () => {

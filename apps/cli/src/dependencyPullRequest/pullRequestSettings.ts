@@ -20,7 +20,7 @@ export type PullRequestSettings = {
 	maxCostUsd: number
 }
 
-// the limits the workflow passes, each checked against its range before any mark is claimed
+// the limits the workflow passes, each checked against its range before any inspection record is claimed
 const workflowLimits = [
 	"weeklyCostCap",
 	"jobTime",

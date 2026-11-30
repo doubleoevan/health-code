@@ -12,7 +12,7 @@ import {
 	withWorkflowEvent,
 } from "../fixtures/fakeRepositoryApi.ts"
 import { createFakeGithubClient, now } from "../fixtures/runPullRequestSteps.ts"
-import { addWeekSpend, claimMark, writeMark } from "./inspectionMarks.ts"
+import { addWeekSpend, claimInspectionRecord, writeInspectionRecord } from "./inspectionRecords.ts"
 import { type Decision, readDecision } from "./pullRequestSettings.ts"
 import { selectPullRequest, writeDecision } from "./selectPullRequest.ts"
 
@@ -162,29 +162,29 @@ test("a fork, a pull request with other changes and a branch Health Code pushed 
 	)
 })
 
-test("a marked version starts nothing again, except for a person who asks", async () => {
+test("a recorded version starts nothing again, except for a person who asks", async () => {
 	const api = createFakeRepositoryApi({ 7: majorPull })
 	api.permissions.set("maintainer", "write")
 	setChecks(api, { test: "failure" }, { test: "success" })
-	const mark = { dependency: "widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
-	assert.equal(await claimMark(createFakeGithubClient(api), { mark, baseCommit }), true)
+	const inspectionRecord = { dependency: "widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z" }
+	assert.equal(await claimInspectionRecord(createFakeGithubClient(api), { inspectionRecord, baseCommit }), true)
 
-	// a second red CI and a rebase find the mark
+	// a second red CI and a rebase find the inspection record
 	assert.match(JSON.stringify(await select(api, failedRunEvent())), /already inspected/)
 	assert.match(JSON.stringify(await select(api, pullRequestEvent("synchronize"))), /already inspected/)
 	assert.equal((await select(api, labeledEvent("health-code", "maintainer"))).outcome, "inspect")
 
-	// a finished mark is copied to a new head without an inspection
-	await writeMark(createFakeGithubClient(api), {
-		mark: { ...mark, status: { state: "success", description: "Fixed" } },
+	// a finished inspection record is copied to a new head without an inspection
+	await writeInspectionRecord(createFakeGithubClient(api), {
+		inspectionRecord: { ...inspectionRecord, status: { state: "success", description: "Fixed" } },
 		baseCommit,
 	})
 	const copied = await select(api, pullRequestEvent("synchronize"))
 	assert.deepEqual([copied.outcome, "note" in copied && copied.note], ["report", "status-copy"])
 
 	// another pull request for the same version gets no copy of that result
-	await writeMark(createFakeGithubClient(api), {
-		mark: { ...mark, pullRequest: 8, status: { state: "success", description: "Fixed" } },
+	await writeInspectionRecord(createFakeGithubClient(api), {
+		inspectionRecord: { ...inspectionRecord, pullRequest: 8, status: { state: "success", description: "Fixed" } },
 		baseCommit,
 	})
 	assert.match(JSON.stringify(await select(api, pullRequestEvent("synchronize"))), /already inspected/)

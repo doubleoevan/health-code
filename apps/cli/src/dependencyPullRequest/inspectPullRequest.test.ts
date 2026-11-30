@@ -19,7 +19,7 @@ import {
 	upgrade,
 } from "../fixtures/runPullRequestSteps.ts"
 import { UserError } from "../userError.ts"
-import { addWeekSpend, claimMark, readMark, readWeekSpend } from "./inspectionMarks.ts"
+import { addWeekSpend, claimInspectionRecord, readInspectionRecord, readWeekSpend } from "./inspectionRecords.ts"
 import { inspectPullRequest, stateFilename } from "./inspectPullRequest.ts"
 import type { Decision } from "./pullRequestSettings.ts"
 import { reportPullRequest } from "./reportPullRequest.ts"
@@ -64,10 +64,16 @@ test("each path picks its flags", async () => {
 	assert.deepEqual(await readFlags(inspectDecision, { HEALTH_CODE_FEATURE_PATCHES: "true" }), [])
 })
 
-test("a rerun of the same workflow run takes over the mark it left unfinished", async () => {
+test("a rerun of the same workflow run takes over the inspection record it left unfinished", async () => {
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
-	const mark = { dependency: "widget", to: "2.0.0", pullRequest: 7, startedAt: "2026-11-27T10:00:00Z", runId: "42" }
-	await claimMark(createFakeGithubClient(api), { mark, baseCommit })
+	const inspectionRecord = {
+		dependency: "widget",
+		to: "2.0.0",
+		pullRequest: 7,
+		startedAt: "2026-11-27T10:00:00Z",
+		runId: "42",
+	}
+	await claimInspectionRecord(createFakeGithubClient(api), { inspectionRecord, baseCommit })
 
 	// run both steps again under the same run id
 	const { output, checkArguments } = await runPullRequestSteps(inspectDecision, { api })
@@ -78,14 +84,14 @@ test("a rerun of the same workflow run takes over the mark it left unfinished", 
 
 test("a run that loses the claim inspects nothing and writes nothing", async () => {
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
-	const mark = { dependency: "widget", to: "2.0.0", pullRequest: 8, startedAt: "2026-11-27T10:00:00Z" }
-	await claimMark(createFakeGithubClient(api), { mark, baseCommit })
+	const inspectionRecord = { dependency: "widget", to: "2.0.0", pullRequest: 8, startedAt: "2026-11-27T10:00:00Z" }
+	await claimInspectionRecord(createFakeGithubClient(api), { inspectionRecord, baseCommit })
 
 	// run both steps for the version another run holds
 	const { output, checkArguments } = await runPullRequestSteps(inspectDecision, { api })
 	await rm(output, { recursive: true, force: true })
 	assert.deepEqual([checkArguments, readStatuses(api), readComments(api)], [[], [], []])
-	assert.equal((await readMark(createFakeGithubClient(api), mark))?.pullRequest, 8)
+	assert.equal((await readInspectionRecord(createFakeGithubClient(api), inspectionRecord))?.pullRequest, 8)
 })
 
 test("an inspection that fails or is rejected ends the status and says so", async () => {
@@ -221,10 +227,13 @@ test("a missing account token stops before the claim and names the Dependabot se
 		)
 		assert.equal(JSON.parse(await readFile(join(output, stateFilename), "utf8")).phase, "blocked")
 
-		// check that the report step ends the status and leaves the mark unclaimed
+		// check that the report step ends the status and leaves the inspection record unclaimed
 		await reportPullRequest({ environment, request: api.request, now })
 		assert.deepEqual(readStatuses(api), ["error: The inspection could not start. See the workflow run"])
-		assert.equal(await readMark(createFakeGithubClient(api), { dependency: "widget", to: "2.0.0" }), undefined)
+		assert.equal(
+			await readInspectionRecord(createFakeGithubClient(api), { dependency: "widget", to: "2.0.0" }),
+			undefined,
+		)
 	} finally {
 		await rm(output, { recursive: true, force: true })
 	}
@@ -247,12 +256,15 @@ test("the cap gets the status and one comment, or the status only", async () => 
 	const quiet = await runPullRequestSteps(capDecision, { check: "skip", settings: { HEALTH_CODE_AT_CAP: "status" } })
 	assert.deepEqual([readStatuses(quiet.api).length, readComments(quiet.api)], [1, []])
 
-	// check that a cap reached between the two steps is answered the same way and claims no mark
+	// check that a cap reached between the two steps is answered the same way and claims no inspection record
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
 	await addWeekSpend(createFakeGithubClient(api), { usd: 151, baseCommit, now })
 	const late = await runPullRequestSteps(inspectDecision, { api })
 	assert.deepEqual([late.checkArguments, readStatuses(api).length, readComments(api).length], [[], 1, 1])
-	assert.equal(await readMark(createFakeGithubClient(api), { dependency: "widget", to: "2.0.0" }), undefined)
+	assert.equal(
+		await readInspectionRecord(createFakeGithubClient(api), { dependency: "widget", to: "2.0.0" }),
+		undefined,
+	)
 
 	// remove the output folders
 	for (const { output } of [commented, quiet, late]) {

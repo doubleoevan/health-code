@@ -1,13 +1,13 @@
 import { UserError } from "../userError.ts"
 import { type GithubClient, readProperty } from "./githubClient.ts"
-import type { MarkStatus } from "./inspectionMarks.ts"
+import type { InspectionOutcome } from "./inspectionRecords.ts"
 import { statusContext } from "./pullRequestSettings.ts"
 import { commentMarker } from "./toPullRequestComment.ts"
 
 // the account the workflow's token comments as
 const workflowLogin = "github-actions[bot]"
 
-type CommitStatus = { state: "pending" | MarkStatus["state"]; description: string }
+type CommitStatus = { state: "pending" | InspectionOutcome["state"]; description: string }
 
 /**
  * Names the folder the inspect step writes its report and state to.

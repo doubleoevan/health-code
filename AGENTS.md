@@ -33,7 +33,7 @@ The library ships the inspection engine. The site and command workspaces consume
 | The CI command, its arguments, output files, account setup or the standalone executable build | `apps/cli/` | Consume the library through its public entry. |
 | Installing the standalone executable in GitHub Actions | `action/` | Verify the checksum and the attestation before anything reaches `PATH`. |
 | A dependency pull request's target | `packages/health-code/` | `readPullRequestTarget`. Answer a branch of the repository that changes only package files, whoever opened it. Print only names and versions that pass npm's grammar. |
-| Which event starts an inspection, the Inspection mark, the weekly cost cap, the comment, the status or the wait step | `apps/cli/src/dependencyPullRequest/` | Treat the event and the pull request as data. Build the comment from fixed copy and report fields. |
+| Which event starts an inspection, the inspection record, the weekly cost cap, the comment, the status or the wait step | `apps/cli/src/dependencyPullRequest/` | Treat the event and the pull request as data. Build the comment from fixed copy and report fields. |
 | The dependency pull request workflow or a caller of it | `.github/workflows/` | Never check out a pull request. Keep expressions out of run steps. Only the `inspect` job holds a secret or a write permission. `scripts/dependencyPullRequestsWorkflow.test.ts` checks all three. |
 | Lint, types, dependency policy, import rules, or test discovery | `scripts/` and root tool configs | See scripts/AGENTS.md and DEVELOPMENT.md. |
 | CI, releases or dependency updates | `.github/` | CI and /ship both invoke `bash scripts/preflight.sh`. Only `publish-executables` in `release.yml` may hold `contents: write`. |

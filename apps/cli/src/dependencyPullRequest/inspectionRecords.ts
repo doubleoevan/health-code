@@ -5,51 +5,54 @@ import { UserError } from "../userError.ts"
 import { type GithubClient, readProperty } from "./githubClient.ts"
 
 // the result a finished inspection leaves for a later head of the same pull request
-const markStatusSchema = z.object({
+const inspectionOutcomeSchema = z.object({
 	state: z.enum(["success", "failure", "error"]),
 	description: z.string().max(140),
 	repairPullRequest: z.number().int().positive().optional(),
 })
-export type MarkStatus = z.infer<typeof markStatusSchema>
+export type InspectionOutcome = z.infer<typeof inspectionOutcomeSchema>
 
 // the record that one dependency and version was inspected in this repository
-const inspectionMarkSchema = z.object({
+const inspectionRecordSchema = z.object({
 	dependency: z.string(),
 	to: z.string(),
 	pullRequest: z.number(),
 	startedAt: z.string(),
 	runId: z.string().optional(),
-	status: markStatusSchema.optional(),
+	status: inspectionOutcomeSchema.optional(),
 })
-export type InspectionMark = z.infer<typeof inspectionMarkSchema>
+export type InspectionRecord = z.infer<typeof inspectionRecordSchema>
 
 // one inspection's cost, in a reference of its own. github accepts a non-fast-forward update outside branches
 const spendRecordSchema = z.object({ usd: z.number().nonnegative() })
 const maxWeekRecords = 1000
 
 type RecordCommit = { commit: string; tree: string; record: unknown }
-// a mark to write and the commit whose tree its record reuses
-type MarkWrite = { mark: InspectionMark; baseCommit: string }
-type MarkKey = Pick<InspectionMark, "dependency" | "to">
+// an inspection record to write and the commit whose tree its record reuses
+type RecordWrite = { inspectionRecord: InspectionRecord; baseCommit: string }
+type RecordKey = Pick<InspectionRecord, "dependency" | "to">
 
 const spendPrefix = "health-code/spend"
 
 /**
- * Names the Git reference that marks one dependency and version by its digest.
+ * Names the Git reference that holds the inspection record of one dependency and version, by its digest.
  */
-export function toMarkReference({ dependency, to }: MarkKey): string {
+export function toRecordReference({ dependency, to }: RecordKey): string {
 	const digest = createHash("sha256").update(`${dependency}@${to}`).digest("hex")
 	return `health-code/inspections/${digest}`
 }
 
 /**
- * Reads the mark of a dependency and version, or nothing when it was never inspected.
+ * Reads the inspection record of a dependency and version, or nothing when it was never inspected.
  */
-export async function readMark(client: GithubClient, key: MarkKey): Promise<InspectionMark | undefined> {
-	const recordCommit = await readRecordCommit(client, toMarkReference(key))
-	const parsed = inspectionMarkSchema.safeParse(recordCommit?.record)
+export async function readInspectionRecord(
+	client: GithubClient,
+	key: RecordKey,
+): Promise<InspectionRecord | undefined> {
+	const recordCommit = await readRecordCommit(client, toRecordReference(key))
+	const parsed = inspectionRecordSchema.safeParse(recordCommit?.record)
 
-	// treat a reference with an unreadable record as a mark without a result
+	// treat a reference with an unreadable record as an inspection record without a result
 	if (recordCommit && !parsed.success) {
 		return { ...key, pullRequest: 0, startedAt: "" }
 	}
@@ -57,46 +60,47 @@ export async function readMark(client: GithubClient, key: MarkKey): Promise<Insp
 }
 
 /**
- * Claims a dependency and version for one inspection, or reports that another run holds the mark.
+ * Claims a dependency and version for one inspection, or reports that another run holds the inspection record.
  */
-export async function claimMark(client: GithubClient, markWrite: MarkWrite): Promise<boolean> {
-	return (await createMark(client, markWrite)).isCreated
+export async function claimInspectionRecord(client: GithubClient, recordWrite: RecordWrite): Promise<boolean> {
+	return (await createInspectionRecord(client, recordWrite)).isCreated
 }
 
 /**
- * Writes a mark's record, replacing the record of an earlier inspection of the same dependency and version.
+ * Writes an inspection record, replacing the one from an earlier inspection of the same dependency and version.
  */
-export async function writeMark(client: GithubClient, markWrite: MarkWrite): Promise<void> {
-	const { commit, isCreated } = await createMark(client, markWrite)
+export async function writeInspectionRecord(client: GithubClient, recordWrite: RecordWrite): Promise<void> {
+	const { commit, isCreated } = await createInspectionRecord(client, recordWrite)
 	if (isCreated) {
 		return
 	}
 
 	// point the existing reference at the new record
-	const reference = toMarkReference(markWrite.mark)
+	const reference = toRecordReference(recordWrite.inspectionRecord)
 	const updateResponse = await client.send("PATCH", `/git/refs/${reference}`, { sha: commit, force: true })
 	if (updateResponse.status !== 200) {
 		throw toStateError(updateResponse.status)
 	}
 }
 
-// store the record in a commit and create the mark's reference, which github rejects when it exists
-async function createMark(
+// store the record in a commit and create the inspection record's reference, which github rejects when it exists
+async function createInspectionRecord(
 	client: GithubClient,
-	{ mark, baseCommit }: MarkWrite,
+	{ inspectionRecord, baseCommit }: RecordWrite,
 ): Promise<{ commit: string; isCreated: boolean }> {
 	const tree = await readTree(client, baseCommit)
-	const commit = await createRecordCommit(client, { record: mark, tree, parents: [] })
+	const commit = await createRecordCommit(client, { record: inspectionRecord, tree, parents: [] })
 
 	// create the reference once. 422 means it exists
-	const reference = `refs/${toMarkReference(mark)}`
+	const reference = `refs/${toRecordReference(inspectionRecord)}`
 	const createResponse = await client.send("POST", "/git/refs", { ref: reference, sha: commit })
 	if (createResponse.status === 201) {
 		return { commit, isCreated: true }
 	}
 
 	// github also answers 422 to a request it cannot validate, so confirm that the reference exists
-	const existing = createResponse.status === 422 ? await client.get(`/git/ref/${toMarkReference(mark)}`) : undefined
+	const existing =
+		createResponse.status === 422 ? await client.get(`/git/ref/${toRecordReference(inspectionRecord)}`) : undefined
 	if (existing?.status !== 200) {
 		throw toStateError(createResponse.status)
 	}

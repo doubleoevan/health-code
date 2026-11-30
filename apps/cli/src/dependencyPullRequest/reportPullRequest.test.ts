@@ -20,11 +20,11 @@ import {
 	selectedPullRequest,
 	toSavedReport,
 } from "../fixtures/runPullRequestSteps.ts"
-import { readMark, readWeekSpend } from "./inspectionMarks.ts"
+import { readInspectionRecord, readWeekSpend } from "./inspectionRecords.ts"
 import { replaceComment } from "./pullRequestWrites.ts"
 import { commentMarker, limitReachedSchema, toWorkflowLimitReachedText } from "./toPullRequestComment.ts"
 
-test("an inspection ends with one status, one comment, one mark and its cost in the week", async () => {
+test("an inspection ends with one status, one comment, one inspection record and its cost in the week", async () => {
 	const { api, output, checkArguments } = await runPullRequestSteps(inspectDecision)
 	try {
 		// test the upgrade only at the base commit and open the pull request
@@ -54,8 +54,14 @@ test("an inspection ends with one status, one comment, one mark and its cost in 
 		])
 
 		// record the result and the cost
-		const mark = await readMark(createFakeGithubClient(api), { dependency: "widget", to: "2.0.0" })
-		assert.deepEqual(mark?.status, { state: "failure", description: "Verdict: Fixed. No pull request holds the fix" })
+		const inspectionRecord = await readInspectionRecord(createFakeGithubClient(api), {
+			dependency: "widget",
+			to: "2.0.0",
+		})
+		assert.deepEqual(inspectionRecord?.status, {
+			state: "failure",
+			description: "Verdict: Fixed. No pull request holds the fix",
+		})
 		assert.equal(await readWeekSpend(createFakeGithubClient(api), now), 1.8)
 	} finally {
 		await rm(output, { recursive: true, force: true })
@@ -180,7 +186,7 @@ test("the comment names each package only one side moves", async () => {
 	assert.equal(comment.includes("untrusted"), false)
 })
 
-test("a second inspection replaces the comment and the mark, and removes the label", async () => {
+test("a second inspection replaces the comment and the inspection record, and removes the label", async () => {
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
 	const first = await runPullRequestSteps(inspectDecision, { api })
 	const second = await runPullRequestSteps({ ...inspectDecision, startPath: "asked" }, { api })
@@ -208,7 +214,7 @@ test("a head the pull request moved to during the inspection gets the status too
 	assert.deepEqual(readStatuses(movedApi), [])
 })
 
-test("a marked result is copied to a new head, and a person who asked gets the reason", async () => {
+test("a recorded result is copied to a new head, and a person who asked gets the reason", async () => {
 	const api = createFakeRepositoryApi({ 7: { to: "2.0.0" } })
 	api.repairPullRequests.set("health-code/main/widget-2.0.0", 12)
 	const first = await runPullRequestSteps(inspectDecision, { api })

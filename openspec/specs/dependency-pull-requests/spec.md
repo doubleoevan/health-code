@@ -88,8 +88,8 @@ The workflow SHALL start an Inspection when a person with write access adds the 
 
 #### Scenario: The version was inspected before
 
-- **WHEN** a maintainer adds the label to a pull request whose dependency and version already have an Inspection mark
-- **THEN** a new Inspection starts and its result replaces the mark's record and the comment
+- **WHEN** a maintainer adds the label to a pull request whose dependency and version already have an inspection record
+- **THEN** a new Inspection starts and its result replaces the inspection record and the comment
 
 #### Scenario: A person without write access
 
@@ -213,27 +213,27 @@ Each job SHALL install the standalone executable released from the commit the ca
 
 ### Requirement: Inspect a dependency and version once
 
-The workflow SHALL record an Inspection mark for a dependency and version in the caller's repository when an Inspection starts. The Major and Red paths SHALL start nothing when the mark exists. Only the Asked path and the form SHALL inspect the same dependency and version again. The mark SHALL need no service or token beyond the workflow's own.
+The workflow SHALL keep an inspection record for a dependency and version in the caller's repository when an Inspection starts. The Major and Red paths SHALL start nothing when the inspection record exists. Only the Asked path and the form SHALL inspect the same dependency and version again. The inspection record SHALL need no service or token beyond the workflow's own.
 
 #### Scenario: A second red CI
 
-- **WHEN** CI finishes red again on a pull request whose dependency and version are marked
+- **WHEN** CI finishes red again on a pull request whose dependency and version have an inspection record
 - **THEN** no Inspection starts and the pull request gets no second comment
 
 #### Scenario: A rebase
 
-- **WHEN** the bot rebases a pull request whose dependency and version are marked
+- **WHEN** the bot rebases a pull request whose dependency and version have an inspection record
 - **THEN** no Inspection starts
 
 #### Scenario: Two events at once
 
 - **WHEN** two runs for the same dependency and version reach the inspection job together
-- **THEN** one claims the mark and inspects, and the other ends without an Inspection
+- **THEN** one claims the inspection record and inspects, and the other ends without an Inspection
 
 #### Scenario: The bot opens a new version
 
 - **WHEN** the bot replaces the pull request with one for a newer version
-- **THEN** that version has no mark and can start an Inspection
+- **THEN** that version has no inspection record and can start an Inspection
 
 ### Requirement: Check the upgrade and open a repair pull request
 
@@ -319,8 +319,8 @@ The workflow SHALL set a commit status named `health-code` on the dependency pul
 
 #### Scenario: A rebase after an Inspection
 
-- **WHEN** a new head arrives on a dependency pull request whose dependency and version are marked
-- **THEN** the new head gets the mark's result as its status, with no Inspection and without waiting behind a running one
+- **WHEN** a new head arrives on a dependency pull request whose dependency and version have an inspection record
+- **THEN** the new head gets the inspection record's result as its status, with no Inspection and without waiting behind a running one
 
 ### Requirement: Wait for the inspection before installing
 
@@ -358,7 +358,7 @@ The workflow SHALL keep the running model and sandbox cost of the week's Inspect
 #### Scenario: At the cap
 
 - **WHEN** the week's total has reached the cap and a major dependency pull request opens
-- **THEN** no Inspection starts, no mark is recorded, the status says the cap is reached and the pull request gets one comment
+- **THEN** no Inspection starts, no inspection record is kept, the status says the cap is reached and the pull request gets one comment
 
 #### Scenario: A cap of zero
 

@@ -7,7 +7,12 @@ import { isBranchName, openPullRequest } from "../openPullRequest.ts"
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { UserError } from "../userError.ts"
 import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
-import { claimMark, readMark, readWeekSpend, writeMark } from "./inspectionMarks.ts"
+import {
+	claimInspectionRecord,
+	readInspectionRecord,
+	readWeekSpend,
+	writeInspectionRecord,
+} from "./inspectionRecords.ts"
 import {
 	type InspectDecision,
 	type PullRequestSettings,
@@ -46,7 +51,7 @@ type InspectOptions = {
 }
 
 /**
- * Claims the mark, sets the pending status and runs the check for the upgrade the select step chose.
+ * Claims the inspection record, sets the pending status and runs the check for the upgrade the select step chose.
  */
 export async function inspectPullRequest({
 	environment,
@@ -87,21 +92,27 @@ export async function inspectPullRequest({
 		return { isComplete: true }
 	}
 
-	// claim the dependency and version, or replace the mark when a person asked
+	// claim the dependency and version, or replace the inspection record when a person asked
 	const { upgrade, baseCommit, headCommit, pullRequest, startPath } = decision
 	const startedAt = new Date(now).toISOString()
 	const runId = environment.GITHUB_RUN_ID
-	const mark = { dependency: upgrade.dependency, to: upgrade.to, pullRequest, startedAt, ...(runId && { runId }) }
+	const inspectionRecord = {
+		dependency: upgrade.dependency,
+		to: upgrade.to,
+		pullRequest,
+		startedAt,
+		...(runId && { runId }),
+	}
 	if (startPath === "asked") {
-		await writeMark(client, { mark, baseCommit })
+		await writeInspectionRecord(client, { inspectionRecord, baseCommit })
 	}
 
-	// take over an unfinished mark this same workflow run left, so a rerun can end what it started
-	const isClaimed = startPath === "asked" || (await claimMark(client, { mark, baseCommit }))
-	const heldMark = isClaimed ? undefined : await readMark(client, mark)
-	const isOwnRerun = Boolean(runId) && heldMark?.runId === runId && !heldMark?.status
+	// take over an unfinished inspection record this same workflow run left, so a rerun can end what it started
+	const isClaimed = startPath === "asked" || (await claimInspectionRecord(client, { inspectionRecord, baseCommit }))
+	const heldRecord = isClaimed ? undefined : await readInspectionRecord(client, inspectionRecord)
+	const isOwnRerun = Boolean(runId) && heldRecord?.runId === runId && !heldRecord?.status
 
-	// leave the inspection to the run that holds the mark
+	// leave the inspection to the run that holds the inspection record
 	if (!isClaimed && !isOwnRerun) {
 		await writeState({ phase: "lost" })
 		log(`Another run already inspects ${upgrade.dependency} ${upgrade.to}. No inspection started.`)

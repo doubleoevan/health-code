@@ -114,7 +114,7 @@ permissions: {}
 
 jobs:
   # Decide from the event and the pull request's files. This job holds no secret and cannot write. Read every
-  # limit input here. A value outside its range fails before the inspect job claims the Inspection mark.
+  # limit input here. A value outside its range fails before the inspect job claims the inspection record.
   select:
     runs-on: ubuntu-latest
     timeout-minutes: 10

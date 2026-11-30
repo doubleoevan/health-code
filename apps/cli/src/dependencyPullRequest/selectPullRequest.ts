@@ -9,7 +9,7 @@ import {
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { UserError } from "../userError.ts"
 import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
-import { readMark, readWeekSpend } from "./inspectionMarks.ts"
+import { readInspectionRecord, readWeekSpend } from "./inspectionRecords.ts"
 import {
 	type Decision,
 	decisionSchema,
@@ -35,7 +35,7 @@ const noneReasons = {
 	"fork-run": "The workflow run belongs to a fork.",
 	"no-pull-request": "The failed run has no open pull request from this repository.",
 	versions: "The pull request's versions are not plain release versions.",
-	marked: "This dependency and version was already inspected. Add the label to inspect it again.",
+	recorded: "This dependency and version was already inspected. Add the label to inspect it again.",
 	"not-major": "The upgrade is not a major upgrade. An inspection starts if the repository's CI fails on it.",
 	"major-off": "The Major path is off.",
 	"red-off": "The Red path is off.",
@@ -215,11 +215,12 @@ async function decide({
 	const { dependency, from, to } = target.upgrade
 	const selectedUpgrade = { startPath, pullRequest, headCommit, baseCommit, upgrade: { dependency, from, to } }
 
-	// leave a marked version alone unless a person asked, and copy its result to a new head
-	const mark = trigger === "asked" ? undefined : await readMark(client, { dependency, to })
-	if (mark) {
-		const shouldCopyStatus = trigger === "opened" && mark.status !== undefined && mark.pullRequest === pullRequest
-		return shouldCopyStatus ? { outcome: "report", note: "status-copy", ...selectedUpgrade } : toNone("marked")
+	// leave a recorded version alone unless a person asked, and copy its result to a new head
+	const inspectionRecord = trigger === "asked" ? undefined : await readInspectionRecord(client, { dependency, to })
+	if (inspectionRecord) {
+		const shouldCopyStatus =
+			trigger === "opened" && inspectionRecord.status !== undefined && inspectionRecord.pullRequest === pullRequest
+		return shouldCopyStatus ? { outcome: "report", note: "status-copy", ...selectedUpgrade } : toNone("recorded")
 	}
 
 	// apply the path's own rule

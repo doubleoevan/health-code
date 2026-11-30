@@ -2,7 +2,12 @@ import { isPackageName, type PullRequestTarget, readPullRequestTarget, toUsageCo
 import { toPatchBranch } from "../openPullRequest.ts"
 import { readGithubToken } from "../readEnvironmentSettings.ts"
 import { createGithubClient, type GithubClient, readProperty } from "./githubClient.ts"
-import { addWeekSpend, type MarkStatus, readMark, writeMark } from "./inspectionMarks.ts"
+import {
+	addWeekSpend,
+	type InspectionOutcome,
+	readInspectionRecord,
+	writeInspectionRecord,
+} from "./inspectionRecords.ts"
 import type { InspectState } from "./inspectPullRequest.ts"
 import {
 	type InspectDecision,
@@ -43,7 +48,7 @@ type ReportContext = {
 	readTarget: () => Promise<PullRequestTarget>
 }
 
-const commitStateByVerdict: Record<Verdict, MarkStatus["state"]> = {
+const commitStateByVerdict: Record<Verdict, InspectionOutcome["state"]> = {
 	"Passes as is": "success",
 	Fixed: "failure",
 	"Fixed with test changes": "failure",
@@ -52,7 +57,7 @@ const commitStateByVerdict: Record<Verdict, MarkStatus["state"]> = {
 }
 
 /**
- * Ends the select step's decision on the pull request: the status, the comment, the mark and the week's spend.
+ * Ends the select step's decision on the pull request: the status, the comment, the inspection record and the week's spend.
  */
 export async function reportPullRequest({
 	environment,
@@ -106,10 +111,15 @@ async function reportWithoutInspection(context: ReportContext, decision: ReportD
 		return
 	}
 
-	// copy the result of the marked inspection to the new head
-	const mark = upgrade && (await readMark(client, { dependency: upgrade.dependency, to: upgrade.to }))
-	if (mark?.status && mark.pullRequest === pullRequest && headCommit) {
-		await setStatus(client, { commit: headCommit, status: mark.status, targetUrl: toStatusUrl(context, mark.status) })
+	// copy the result of the recorded inspection to the new head
+	const inspectionRecord =
+		upgrade && (await readInspectionRecord(client, { dependency: upgrade.dependency, to: upgrade.to }))
+	if (inspectionRecord?.status && inspectionRecord.pullRequest === pullRequest && headCommit) {
+		await setStatus(client, {
+			commit: headCommit,
+			status: inspectionRecord.status,
+			targetUrl: toStatusUrl(context, inspectionRecord.status),
+		})
 	}
 }
 
@@ -163,13 +173,13 @@ async function reportInspection(context: ReportContext, decision: InspectDecisio
 		? await readRepairPullRequest(client, { branch: repairBranch, baseBranch: state.baseBranch }).catch(() => undefined)
 		: undefined
 
-	// give the status and the Inspection mark the limit that stopped it
+	// give the status and the inspection record the limit that stopped it
 	const limitReachedText = toSavedLimitReachedText({ state, report, savedUpgrade })
 	const status = toStatus({ savedUpgrade, state, repairPullRequest, limitReachedText })
 	const startedAt = state.startedAt ?? new Date(context.now).toISOString()
-	const mark = { dependency: upgrade.dependency, to: upgrade.to, pullRequest, startedAt, status }
+	const inspectionRecord = { dependency: upgrade.dependency, to: upgrade.to, pullRequest, startedAt, status }
 
-	// attempt every write, so one that fails leaves no pending status, uncounted cost or unfinished mark
+	// attempt every write, so one that fails leaves no pending status, uncounted cost or unfinished inspection record
 	const writeComment = async (): Promise<void> => {
 		const comment = toComment({ context, decision, state, report, savedUpgrade, repairPullRequest, limitReachedText })
 		await replaceComment(client, { pullRequest, body: comment })
@@ -178,7 +188,7 @@ async function reportInspection(context: ReportContext, decision: InspectDecisio
 		setStatus(client, { commit: headCommit, status, targetUrl: toStatusUrl(context, status) }),
 		setStatusOnNewHead(context, { decision, status }),
 		addSpend({ context, baseCommit, state, report, spend: await readSpend(output), hasResult: Boolean(savedUpgrade) }),
-		writeMark(client, { mark, baseCommit }),
+		writeInspectionRecord(client, { inspectionRecord, baseCommit }),
 		writeComment(),
 	])
 	const failedWrite = writes.find((write) => write.status === "rejected")
@@ -190,7 +200,7 @@ async function reportInspection(context: ReportContext, decision: InspectDecisio
 // give a head the pull request moved to during the inspection the same status, when it holds the same upgrade
 async function setStatusOnNewHead(
 	context: ReportContext,
-	{ decision, status }: { decision: InspectDecision; status: MarkStatus },
+	{ decision, status }: { decision: InspectDecision; status: InspectionOutcome },
 ): Promise<void> {
 	const target = await context.readTarget()
 	if (!("upgrade" in target) || target.headCommit === decision.headCommit) {
@@ -233,7 +243,7 @@ function toStatus({
 	state: InspectState
 	repairPullRequest?: number
 	limitReachedText?: string
-}): MarkStatus {
+}): InspectionOutcome {
 	// name the limit that left the upgrade untested or ended the inspection
 	if (limitReachedText && (!savedUpgrade || savedUpgrade.verdict === "Untested")) {
 		return { state: "error", description: limitReachedText }
@@ -360,7 +370,7 @@ function toPullRequestUrl(client: GithubClient, pullRequest: number): string {
 }
 
 // link a status to the pull request that holds the fix, or to the workflow run
-function toStatusUrl({ client, environment }: ReportContext, status: MarkStatus): string | undefined {
+function toStatusUrl({ client, environment }: ReportContext, status: InspectionOutcome): string | undefined {
 	return status.repairPullRequest ? toPullRequestUrl(client, status.repairPullRequest) : toRunUrl(environment)
 }
 
