@@ -227,6 +227,27 @@ test("a new failure in the Final patch check is rerun once, and only a clean rer
 	}
 })
 
+test("a new failure in an Agent Attempt's check is rerun once before the turn is rejected", async () => {
+	// fail the first test run inside the attempt only
+	let failedRunCount = 0
+	const { report, modelInspection } = await replayPatch("repair", {
+		toFlakyFile: (context) => {
+			if (context.attemptEnd !== undefined && failedRunCount === 0) {
+				failedRunCount++
+				return "widget.test.ts"
+			}
+		},
+	})
+
+	// keep the repair from its first turn and reject no turn
+	assert.equal(failedRunCount, 1)
+	assert.equal(report.verdict, "Fixed")
+	const rejectedTurns = modelInspection.timeline.filter(
+		(event) => event.type === "detail" && event.text.startsWith("Agent turn"),
+	)
+	assert.deepEqual(rejectedTurns, [])
+})
+
 test("a first run with a new failure that uses its full sized time still gets a complete rerun", async () => {
 	// a Baseline whose quick steps size each later check to its floor
 	const quickCheck: CheckResult = {

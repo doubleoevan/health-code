@@ -83,7 +83,7 @@ export async function writeInspectionRecord(client: GithubClient, recordWrite: R
 	}
 }
 
-// store the record in a commit and create the inspection record's reference, which github rejects when it exists
+// store the record in a commit and create the inspection record's reference, which GitHub rejects when it exists
 async function createInspectionRecord(
 	client: GithubClient,
 	{ inspectionRecord, baseCommit }: RecordWrite,

@@ -202,7 +202,7 @@ export function cleanInstall(current: Observation, baseline: Observation): boole
 /**
  * Reports a test comparison that failed against the Baseline, with the cases that failed where the Baseline did not.
  */
-export class NewTestFailureError extends Error {
+class NewTestFailureError extends Error {
 	constructor(
 		message: string,
 		readonly failedCases: { file: string; name: string }[],
@@ -212,7 +212,7 @@ export class NewTestFailureError extends Error {
 	}
 }
 
-export async function verifyTree(evidence: PatchEvidence, state: CandidateCommits): Promise<PatchVerification> {
+async function verifyTree(evidence: PatchEvidence, state: CandidateCommits): Promise<PatchVerification> {
 	requireBaseline(evidence)
 	const { adapter, baselinePatchVerificationInputs, baseInstall, baseTests, inspectionReport } = evidence
 
@@ -286,6 +286,27 @@ export async function verifyTree(evidence: PatchEvidence, state: CandidateCommit
 		.filter(([file, name]) => !prior.has(JSON.stringify([file, name])))
 		.map(([file, name]) => ({ file, name }))
 	return { install, typecheck, tests, installation, testNetwork: adapter.lastObservation, addedCases }
+}
+
+/**
+ * Verifies the restored tree and reruns a new test failure once, keeping the result only after a clean second run.
+ */
+export async function verifyTreeWithRerun(
+	evidence: PatchEvidence,
+	state: CandidateCommits,
+): Promise<PatchVerification> {
+	try {
+		return await verifyTree(evidence, state)
+	} catch (error) {
+		if (!(error instanceof NewTestFailureError)) {
+			throw error
+		}
+
+		// give the restore and the rerun a whole run's time, however long the first run took
+		evidence.context.extendGroup(evidence.context.finalCheckRunMs())
+		await workspace(evidence, { kind: "restore", tip: state.tip })
+		return { ...(await verifyTree(evidence, state)), unconfirmedCases: error.failedCases }
+	}
 }
 
 function toEvidenceError(message: string, observation: Observation | undefined): string {

@@ -21,7 +21,7 @@ import {
 	type PatchEvidence,
 	type PatchVerificationInputs,
 	requireBaseline,
-	verifyTree,
+	verifyTreeWithRerun,
 	workspace,
 } from "./verifyCandidate.ts"
 
@@ -119,7 +119,7 @@ export async function attemptUpgrade(
 			await applyDecision({ evidence, state, match, edit, testFiles })
 
 			await workspace(evidence, { kind: "restore", tip: state.tip })
-			await verifyTree(evidence, state)
+			await verifyTreeWithRerun(evidence, state)
 
 			// measure an adoption against the original source
 			if (match) {

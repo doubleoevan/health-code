@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import type { CodeFeatureMatch, Patch, PatchVerification } from "../agentContracts.ts"
+import type { CodeFeatureMatch, Patch } from "../agentContracts.ts"
 import { rethrowInspectionFailure } from "../collectEvents.ts"
 import { InspectionError, PatchOutputTooLargeError, SandboxUnavailableError } from "../contracts.ts"
 import type { ModelInspection } from "../inspection/inspectModels.ts"
@@ -14,13 +14,12 @@ import { toAttemptLimitError } from "./toAttemptLimitError.ts"
 import {
 	type CandidateCommits,
 	cleanInstall,
-	NewTestFailureError,
 	type PatchEvidence,
 	recordCommit,
 	requireBaseline,
 	trackedLockfile,
 	verifyManifest,
-	verifyTree,
+	verifyTreeWithRerun,
 	workspace,
 } from "./verifyCandidate.ts"
 
@@ -149,7 +148,7 @@ async function preparePatch(
 	await workspace(evidence, { kind: "restore", tip: state.tip })
 
 	// verify the restored candidate before exporting replayed mailbox bytes
-	const verification = await verifyTree(evidence, state).catch((error) => rerunNewFailure({ evidence, state, error }))
+	const verification = await verifyTreeWithRerun(evidence, state)
 	const mailbox = await workspace(evidence, { kind: "export", base: state.base, tip: state.tip }).catch((error) => {
 		throw error instanceof PatchOutputTooLargeError ? toPatchSizeError(evidence.context.maxPatchBytes) : error
 	})
@@ -311,20 +310,6 @@ function recordRejection({
 		breakingChange: report.releaseSummary.text,
 		...(limitReached && { limitReached }),
 	}
-}
-
-type RerunNewFailureOptions = { evidence: PatchEvidence; state: CandidateCommits; error: unknown }
-
-// rerun a new test failure once on the restored tree, and keep the Patch only after a clean second run
-async function rerunNewFailure({ evidence, state, error }: RerunNewFailureOptions): Promise<PatchVerification> {
-	if (!(error instanceof NewTestFailureError)) {
-		throw error
-	}
-
-	// give the restore and the rerun a whole run's time, however long the first run took
-	evidence.context.extendGroup(evidence.context.finalCheckRunMs())
-	await workspace(evidence, { kind: "restore", tip: state.tip })
-	return { ...(await verifyTree(evidence, state)), unconfirmedCases: error.failedCases }
 }
 
 async function orderCommits(evidence: PatchEvidence, state: CandidateCommits): Promise<void> {

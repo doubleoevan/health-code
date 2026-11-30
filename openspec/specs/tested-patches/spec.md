@@ -116,7 +116,7 @@ The test review SHALL apply its changed-expectation and added-coverage rules ins
 
 ### Requirement: Rerun a new failure in the Final patch check
 
-When the Final patch check finds a new failure, it SHALL restore the tested tree, install, typecheck and test it once more, and accept the Patch only when the second run has no new failure. Its own limit SHALL hold both runs: twice the sized install, its observer, the sized typecheck and one sized test run. The rerun SHALL get at least one whole run's time from its start, inside the Inspection's limit. It SHALL record what failed only once.
+When the Final patch check or the check after an agent's edit finds a new failure, it SHALL restore the tested tree, install, typecheck and test it once more, and accept the Patch or the edit only when the second run has no new failure. The Final patch check's own limit SHALL hold both runs: twice the sized install, its observer, the sized typecheck and one sized test run. The rerun SHALL get at least one whole run's time from its start, inside the Inspection's limit. It SHALL record what failed only once.
 
 #### Scenario: A flake in the Final patch check
 
@@ -132,6 +132,11 @@ When the Final patch check finds a new failure, it SHALL restore the tested tree
 
 - **WHEN** the first run fails test A and the second fails test B
 - **THEN** no Patch is exported
+
+#### Scenario: A flake inside an Agent Attempt
+
+- **WHEN** the check after an agent's edit fails one new test and its second run passes
+- **THEN** the attempt keeps the edit and rejects no turn
 
 ### Requirement: Leave a Patch unpublished only for a credential or its size
 
