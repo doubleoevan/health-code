@@ -112,7 +112,7 @@ The `health-code` library holds all inspection behavior. The CI command and the 
 
 | Layer | Where | What it does |
 | --- | --- | --- |
-| GitHub wiring | [`.github/workflows/`](.github/workflows), [`action/`](action) | Starts CI on a dependency pull request. The action installs the executable after it checks the checksum and build provenance. |
+| GitHub wiring | [`.github/workflows/`](.github/workflows), [`action/`](action) | Any repository calls the reusable [`dependency-pull-requests.yml`](.github/workflows/dependency-pull-requests.yml) workflow, the [`action`](action.yml) that installs the executable after it checks the checksum and build provenance, and [`action/wait`](action/wait). [`health-code.yml`](.github/workflows/health-code.yml) is this repository's own caller. The other workflows build, test and release Health Code itself. |
 | CI command | [`apps/cli/`](apps/cli) | Runs `check`, `target`, `wait` and `setup` and the select, inspect and report steps. Owns the decision, the inspection record, the weekly cost cap, the status and the comment. |
 | Library | [`packages/health-code/src/`](packages/health-code/src) | Runs one Inspection for a repository, a dependency and a version and returns the Inspection Report. |
 | Guest | [`packages/health-code/guest/`](packages/health-code/guest) | Runs inside the sandbox beside the checkout. It installs, typechecks and tests, watches the network and files and applies the agent's edits. |
