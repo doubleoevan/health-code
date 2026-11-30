@@ -18,7 +18,7 @@ import { inspectSandboxActivity } from "../guest/inspectSandboxActivity.ts"
 import { pageFileAndHookEntries } from "../guest/readPatchVerificationInputs.ts"
 import { readSystemCallLogLines } from "../guest/readSystemCallLogLines.ts"
 import { confirmAgainstBaseline } from "../src/checks/confirmCheck.ts"
-import type { CheckResult, Project } from "../src/contracts.ts"
+import type { CheckResult, Project, TestFailure } from "../src/contracts.ts"
 import { formatManifest } from "../src/patches/formatManifest.ts"
 import { maxSystemCallLogBytes } from "../src/sandbox/maxSystemCallLogBytes.ts"
 import { selectUpgrades } from "../src/upgrades/selectUpgrades.ts"
@@ -333,6 +333,31 @@ test("Bun workspace resolutions use the workspace name from the lockfile", () =>
 		)
 		assert.deepEqual(JSON.parse(invoke(["detect"]).stdout).sources.widget, { ".": "1.0.0", "packages/app": "2.0.0" })
 	}))
+
+test("a new test failure the rerun does not repeat passes the Upgrade Check as unconfirmed", async () => {
+	const toFailure = (name: string): TestFailure => ({ workspace: ".", file: "app.test.ts", name })
+	const failed = (...names: string[]): CheckResult => ({
+		status: "failed",
+		evidence: [],
+		failingTests: names.map(toFailure),
+	})
+	const baseline = failed("existing")
+
+	// pass when the rerun fails only the Baseline's test, or nothing
+	for (const rerun of [failed("existing"), { status: "passed", evidence: [] } satisfies CheckResult]) {
+		const result = await confirmAgainstBaseline(failed("existing", "flaky"), baseline, async () => rerun)
+		assert.equal(result.status, "passed")
+		assert.deepEqual(result.unconfirmedTests, [toFailure("flaky")])
+	}
+
+	// attribute a new failure that repeats, and keep the one that did not as unconfirmed
+	const confirmed = await confirmAgainstBaseline(failed("existing", "flaky", "broken"), baseline, async () =>
+		failed("existing", "broken"),
+	)
+	assert.equal(confirmed.status, "failed")
+	assert.deepEqual(confirmed.status === "failed" && confirmed.failingTests, [toFailure("broken")])
+	assert.deepEqual(confirmed.unconfirmedTests, [toFailure("flaky")])
+})
 
 test("an opaque first failure does not confirm a named failure on retry", async () => {
 	const failed: CheckResult = { status: "failed", failingTests: [], evidence: [] }

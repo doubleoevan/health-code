@@ -17,7 +17,7 @@ Before retaining a Patch the engine SHALL reconcile Baseline and final test inve
 #### Scenario: Test setup lives outside a test directory
 
 - **WHEN** a proposed source edit targets a configured setup module or a helper used only by tests
-- **THEN** the engine rejects the edit using the inspected repository’s test configuration and imports. Unresolved setup leaves the source edit unverified. A Vite or Vitest configuration may compute settings that cannot name setup modules, such as plugins. Its local imports stay protected and its path aliases must be readable without running them.
+- **THEN** the engine rejects the edit using the inspected repository’s test configuration and imports. Unresolved setup leaves the source edit unverified. A Vite or Vitest configuration may compute settings that cannot name setup modules, such as plugins. Its local imports stay protected and its path aliases must be readable without running them. A Vite configuration counts as test configuration only when a package manifest names Vitest. An import of a workspace package by name reaches that package's entry file, so a module that production code imports by package name is not test support.
 
 ### Requirement: Review edits to existing tests
 

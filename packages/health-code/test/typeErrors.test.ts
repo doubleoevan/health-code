@@ -22,6 +22,16 @@ test("compiler errors keep their identity when lines move", () => {
 	assert.deepEqual(readTypeErrors(`${known}error TS5023: Unknown compiler option.\n`), [])
 })
 
+test("a type error keeps its identity when the compiler reorders a union", () => {
+	const older = `src/a.ts(1,1): error TS2322: Type '"complete" | "final"' is not assignable to type '"complete" | "budget"'.\n`
+	const newer = `src/a.ts(1,1): error TS2322: Type '"final" | "complete"' is not assignable to type '"budget" | "complete"'.\n`
+	assert.deepEqual(readTypeErrors(older), readTypeErrors(newer))
+
+	// leave a union nested in a larger type as written
+	const nested = "src/a.ts(1,1): error TS2322: Type '{ a: string | number; }' is not assignable.\n"
+	assert.equal(readTypeErrors(nested)[0]?.name, "TS2322: Type '{ a: string | number; }' is not assignable.")
+})
+
 test("existing type errors permit a comparison and new ones fail", async () => {
 	const baseline = failed(known)
 	assert.equal(isComparable(baseline), true)

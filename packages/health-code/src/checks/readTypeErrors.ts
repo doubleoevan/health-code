@@ -29,10 +29,21 @@ export function readTypeErrors(output: string): TestFailure[] {
 
 		// omit line numbers so an edit above the error keeps its identity
 		const path = posix.normalize(file)
-		const key = JSON.stringify([path, message])
+		const name = toSortedUnions(message)
+		const key = JSON.stringify([path, name])
+
+		// number a repeated error so each occurrence keeps its own identity
 		const occurrence = (occurrences.get(key) ?? 0) + 1
 		occurrences.set(key, occurrence)
-		errors.push({ workspace: ".", file: path, name: occurrence > 1 ? `${message} (${occurrence})` : message })
+		errors.push({ workspace: ".", file: path, name: occurrence > 1 ? `${name} (${occurrence})` : name })
 	}
 	return errors
+}
+
+// sort the members of each flat quoted union so compilers that order them differently name the same error
+function toSortedUnions(message: string): string {
+	return message.replace(
+		/'([^'(){}<>[\]]+ \| [^'(){}<>[\]]+)'/g,
+		(_, union: string) => `'${union.split(" | ").sort().join(" | ")}'`,
+	)
 }

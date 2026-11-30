@@ -4,7 +4,12 @@ import { protectedTestFiles } from "../guest/protectTestSupport.ts"
 import { reviewTestEdit } from "../src/patches/reviewTestEdit.ts"
 
 function protect(config: string, extra: Record<string, string> = {}): Set<string> {
-	const files: Record<string, string> = { "vite.config.ts": config, "src/a.test.ts": 'import "@/a"', ...extra }
+	const files: Record<string, string> = {
+		"package.json": '{"scripts":{"test":"vitest run"}}',
+		"vite.config.ts": config,
+		"src/a.test.ts": 'import "@/a"',
+		...extra,
+	}
 	return protectedTestFiles(Object.keys(files), ["src/a.test.ts"], (file) => files[file] ?? "")
 }
 
@@ -19,6 +24,22 @@ test("Vite settings that cannot be read statically are rejected", () => {
 	]) {
 		assert.throws(() => protect(config), /Dynamic|Unresolved/, config)
 	}
+})
+
+test("a Vite config is not test configuration when no manifest uses Vitest", () => {
+	const files: Record<string, string> = {
+		"package.json": '{"scripts":{"test":"tsx --test src/*.test.ts"}}',
+		"vite.config.ts": "export default defineConfig({ root: fileURLToPath(new URL('./ui', import.meta.url)) })",
+		"ui/vite.config.ts": "export {default} from '../vite.config.ts'",
+		"src/a.test.ts": 'import "./a"',
+		"src/a.ts": "",
+	}
+	const blocked = protectedTestFiles(Object.keys(files), ["src/a.test.ts"], (file) => files[file] ?? "")
+	assert.deepEqual([...blocked].sort(), ["src/a.test.ts", "src/a.ts"])
+
+	// read the same config once a manifest names Vitest
+	files["package.json"] = '{"devDependencies":{"vitest":"4"}}'
+	assert.throws(() => protectedTestFiles(Object.keys(files), ["src/a.test.ts"], (file) => files[file] ?? ""), /Dynamic/)
 })
 
 test("a Vite plugin from a workspace package must resolve to a protected file", () => {
@@ -111,4 +132,21 @@ export default defineConfig({ plugins: [react(), local()], resolve: { alias: { "
 		const replacement = dynamic === '"./plugin"' ? '"./missing"' : "load()"
 		assert.throws(() => protect({ "vitest.config.ts": config.replace(dynamic, replacement) }))
 	}
+})
+
+test("a workspace module that production code imports by package name is not test support", () => {
+	const files: Record<string, string> = {
+		"package.json": '{"workspaces":["packages/*"],"scripts":{"test":"tsx --test packages/*/src/*.test.ts"}}',
+		"packages/agent/package.json": '{"name":"@acme/agent","exports":"./src/index.ts"}',
+		"packages/agent/src/index.ts": 'export * from "./loop.ts"',
+		"packages/agent/src/loop.ts": "",
+		"packages/agent/src/loop.test.ts": 'import "./loop.ts"',
+		"server/reply.ts": 'import "@acme/agent"',
+	}
+	const blocked = protectedTestFiles(
+		Object.keys(files),
+		["packages/agent/src/loop.test.ts"],
+		(file) => files[file] ?? "",
+	)
+	assert.deepEqual([...blocked], ["packages/agent/src/loop.test.ts"])
 })

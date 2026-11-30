@@ -183,17 +183,16 @@ function compareAttempts({
 	const excluded = first.failingTests.filter((test) => known.has(toTestFailureKey(test)))
 	const observed = { attempts, excluded }
 
-	// retain the first attempt's failures when they cannot be reproduced
-	if (second.status !== "failed") {
-		return {
-			...toUntestedResult(second.status === "untested" ? second.reason : "unconfirmed-failure", evidence),
-			...observed,
-			unconfirmedTests: added,
-		}
+	// keep the check untested when the rerun gave no comparable answer
+	if (second.status === "untested") {
+		return { ...toUntestedResult(second.reason, evidence), ...observed, unconfirmedTests: added }
 	}
-	const repeated = new Set(second.failingTests.map(toTestFailureKey))
+
+	// attribute only the new failures the rerun repeats
+	const secondFailures = second.status === "failed" ? second.failingTests : []
+	const repeated = new Set(secondFailures.map(toTestFailureKey))
 	const failingTests = added.filter((test) => repeated.has(toTestFailureKey(test)))
-	if (failingTests.length || repeatedOpaqueFailure(first, second)) {
+	if (failingTests.length || (second.status === "failed" && repeatedOpaqueFailure(first, second))) {
 		return {
 			status: "failed",
 			evidence,
@@ -201,6 +200,14 @@ function compareAttempts({
 			...observed,
 			unconfirmedTests: added.filter((test) => !repeated.has(toTestFailureKey(test))),
 		}
+	}
+
+	// pass when the rerun passed or named failures that repeat none of the new ones, keeping each failure seen once as unconfirmed
+	const isNamedRerun = second.status === "passed" || secondFailures.length > 0
+	if (added.length && isNamedRerun) {
+		const seenOnce = [...added, ...secondFailures.filter((test) => !known.has(toTestFailureKey(test)))]
+		const unconfirmedTests = [...new Map(seenOnce.map((test) => [toTestFailureKey(test), test])).values()]
+		return { status: "passed", evidence, ...observed, unconfirmedTests }
 	}
 	return { ...toUntestedResult("unconfirmed-failure", evidence), ...observed, unconfirmedTests: added }
 }

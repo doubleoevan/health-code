@@ -10,6 +10,7 @@ const moduleSuffixes = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cjs", ".
 const sourceFile = /\.[cm]?[jt]sx?$/
 const runnerConfig = /(?:^|\/)(?:vitest(?:\.workspace)?|vite|jest)\.config\.[cm]?[jt]s$/
 const viteConfig = /(?:^|\/)(?:vitest|vite)\.config\.[cm]?[jt]s$/
+const viteOnlyConfig = /(?:^|\/)vite\.config\.[cm]?[jt]s$/
 
 // the Vite settings that readViteAliases checks or that cannot name test setup modules
 const buildSettings = ["plugins", "resolve", "server", "preview", "build", "define", "css", "optimizeDeps", "esbuild"]
@@ -229,10 +230,21 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 	const viteAliases: ViteAlias[] = []
 
 	// name the packages that resolve inside the repository
-	const packageNames = files
+	const workspacePackages = files
 		.filter((file) => posix.basename(file) === "package.json")
-		.map((file): unknown => JSON.parse(read(file)).name)
-		.filter((name) => typeof name === "string")
+		.map((file) => ({ file, manifest: JSON.parse(read(file)) as Record<string, unknown> }))
+		.filter(({ manifest }) => typeof manifest.name === "string")
+	const packageNames = workspacePackages.map(({ manifest }) => String(manifest.name))
+
+	// resolve a workspace package import to its entry file or subpath
+	function resolveWorkspaceImport(path: string): string | undefined {
+		const owner = workspacePackages.find(({ manifest }) => isPackagePath({ path, dependency: String(manifest.name) }))
+		if (!owner) {
+			return undefined
+		}
+		const subpath = path.slice(String(owner.manifest.name).length + 1)
+		return resolve(owner.file, `./${subpath || toPackageEntry(owner.manifest)}`)
+	}
 
 	// resolve each module the configuration imports
 	function collectViteConfig(file: string, text: string): void {
@@ -268,6 +280,11 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 	// restrict configuration reads to known runner entry points
 	function collectConfigured(file: string): void {
 		if (!runnerConfig.test(file) && !/(?:^|\/)(?:package\.json|bunfig\.toml|jest\.config\.json)$/.test(file)) {
+			return
+		}
+
+		// read a Vite config as test configuration only under Vitest
+		if (viteOnlyConfig.test(file) && !usesVitest) {
 			return
 		}
 
@@ -307,6 +324,7 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 	}
 
 	// collect runner roots and repository module edges
+	const usesVitest = files.some((file) => /(?:^|\/)package\.json$/.test(file) && /\bvitest\b/.test(read(file)))
 	files.forEach(collectConfigured)
 	for (const file of files) {
 		if (sourceFile.test(file)) {
@@ -321,7 +339,11 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 					// follow both alias sources when they name different files
 					const sources = path.startsWith(".")
 						? [[resolve(file, path)]]
-						: [resolveViteAlias(file, path), aliases(file, path).map((name) => resolve("package.json", name))]
+						: [
+								resolveViteAlias(file, path),
+								aliases(file, path).map((name) => resolve("package.json", name)),
+								[resolveWorkspaceImport(path)],
+							]
 					return sources.flatMap((locations) => locations.find((name) => name !== undefined) ?? [])
 				}),
 			)
@@ -347,4 +369,14 @@ export function protectedTestFiles(files: string[], discovered: string[], read: 
 		[...edges.keys()].filter((file) => !testGraph.has(file) && !configured.has(file) && !runnerConfig.test(file)),
 	)
 	return new Set([...reachable(configured), ...[...testGraph].filter((file) => !production.has(file))])
+}
+
+// read the entry a manifest exports, else its module or main field, else its index
+function toPackageEntry(manifest: Record<string, unknown>): string {
+	const root =
+		typeof manifest.exports === "object" && manifest.exports ? Reflect.get(manifest.exports, ".") : manifest.exports
+	const condition =
+		typeof root === "object" && root ? (Reflect.get(root, "import") ?? Reflect.get(root, "default")) : root
+	const entry = [condition, manifest.module, manifest.main].find((value) => typeof value === "string")
+	return typeof entry === "string" ? entry.replace(/^\.\//, "") : "index"
 }

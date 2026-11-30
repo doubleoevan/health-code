@@ -42,6 +42,6 @@ export function createLocalSiteRuntime(environment: NodeJS.ProcessEnv): SiteRunt
 				{ ...environment, HEALTH_CODE_DEPLOYMENT: `local${deploymentSuffix}` },
 				{ githubReads: store.githubReads },
 			)
-	const inspections = new Inspections(store, source)
+	const inspections = new Inspections(store, source, Number(environment.HEALTH_CODE_CONCURRENCY ?? 2))
 	return { port, origin, replay, inspections }
 }

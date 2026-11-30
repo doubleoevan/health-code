@@ -53,6 +53,11 @@ The engine SHALL capture install, applicable typecheck, and test results at the 
 - **WHEN** the Baseline typecheck reports only identified errors and the upgraded project reports the same errors
 - **THEN** the Upgrade Check excludes them and runs its tests. A new error is confirmed and can be repaired
 
+#### Scenario: A compiler that reorders a union
+
+- **WHEN** the upgraded compiler reports a Baseline type error with the members of a quoted union in another order
+- **THEN** the Upgrade Check treats it as the same Baseline error
+
 ### Requirement: Gate each Upgrade Check on installation evidence
 
 Each Install Check SHALL observe the upgrade's install under the registry-only network policy. A connection attempt outside the policy or a file written outside the project SHALL stop that upgrade. An incomplete observation SHALL preclude a passed result.
@@ -75,6 +80,11 @@ An Upgrade Check SHALL bump, install, typecheck, and test a single upgrade from 
 
 - **WHEN** the Baseline failed test A, the upgrade fails A, B and C, and its rerun fails A and C
 - **THEN** the report attributes only C to the Upgrade, records B as unconfirmed, and preserves both observations
+
+#### Scenario: A new failure that does not repeat
+
+- **WHEN** the Baseline failed test A, the upgrade fails A and B, and its rerun fails only A or passes
+- **THEN** the Upgrade Check passes, records B as unconfirmed and preserves both observations
 
 #### Scenario: Opaque baseline test failure
 
