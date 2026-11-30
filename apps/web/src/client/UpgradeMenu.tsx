@@ -336,10 +336,22 @@ function ReleaseFeatures({
 			{!preview.features.length &&
 				preview.sources.slice(0, 3).map((source) => (
 					<p key={source}>
-						<Link href={source}>{source.split("/").at(-1)} release notes</Link>
+						<Link href={source}>{toReleaseLabel(source)} release notes</Link>
 					</p>
 				))}
 			{preview.gaps.length > 0 && preview.sources.length > 0 && <p>Release note coverage is incomplete.</p>}
 		</div>
 	)
+}
+
+/**
+ * Names a release source by the last segment of its address, decoded so a scoped tag reads as written.
+ */
+export function toReleaseLabel(source: string): string {
+	const segment = source.split("/").at(-1) ?? source
+	try {
+		return decodeURIComponent(segment)
+	} catch {
+		return segment
+	}
 }
