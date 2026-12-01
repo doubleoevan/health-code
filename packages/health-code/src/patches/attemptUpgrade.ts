@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { type AgentRole, agentRoleLabels, type CodeFeatureMatch } from "../agentContracts.ts"
+import { toFailingTestLines } from "../checks/confirmCheck.ts"
 import { rethrowInspectionFailure } from "../collectEvents.ts"
 import { SandboxUnavailableError } from "../contracts.ts"
 import type { ModelInspection } from "../inspection/inspectModels.ts"
@@ -63,9 +64,14 @@ export async function attemptUpgrade(
 	let started = false
 	let turn = 0
 
-	// collect failed check details for the first prompt
-	const diagnostics = [report.install, report.typecheck, report.tests]
-		.flatMap((check) => check.evidence.map((item) => (item.stdout + item.stderr).slice(-4000)))
+	// collect failed check details and the failing tests' names for the first prompt
+	const diagnostics = [
+		...[report.install, report.typecheck, report.tests].flatMap((check) =>
+			check.evidence.map((item) => (item.stdout + item.stderr).slice(-4000)),
+		),
+		toFailingTestLines(report.tests, evidence.inspectionReport.baseline.tests),
+	]
+		.filter(Boolean)
 		.join("\n")
 	let lastEvidence = ""
 	while (budget.turns > 0 && Date.now() < budget.end) {
@@ -311,11 +317,16 @@ async function collectDiagnostics(evidence: PatchEvidence, state: CandidateCommi
 		const check = await adapter.typecheck()
 		const tests = await adapter.test()
 
-		// return bounded typecheck and test details
+		// return bounded typecheck and test details with the failing tests' names
 		return (
 			"\n" +
-			[check, tests]
-				.flatMap((result) => result.evidence.map((item) => `${item.stdout}\n${item.stderr}`.slice(-2500)))
+			[
+				...[check, tests].flatMap((result) =>
+					result.evidence.map((item) => `${item.stdout}\n${item.stderr}`.slice(-2500)),
+				),
+				toFailingTestLines(tests, evidence.inspectionReport.baseline.tests),
+			]
+				.filter(Boolean)
 				.join("\n")
 		)
 	}

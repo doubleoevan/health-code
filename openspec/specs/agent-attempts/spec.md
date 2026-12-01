@@ -167,3 +167,8 @@ When an Agent Attempt fits files into a turn's prompt, it SHALL rank first the f
 
 - **WHEN** a repair turn's edit fixes the first type error and the next check fails in a different file
 - **THEN** the next turn's prompt includes that file before the files the first diagnostics named
+
+#### Scenario: Failing tests named in the diagnostics
+
+- **WHEN** a check fails tests whose runner output gives only counts
+- **THEN** the diagnostics name each failing test by its path from the repository root and its name, up to 20 tests and 300 characters each, and mark the tests the Baseline also fails

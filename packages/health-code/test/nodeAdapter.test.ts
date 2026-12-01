@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url"
 import { inspectSandboxActivity } from "../guest/inspectSandboxActivity.ts"
 import { pageFileAndHookEntries } from "../guest/readPatchVerificationInputs.ts"
 import { readSystemCallLogLines } from "../guest/readSystemCallLogLines.ts"
-import { confirmAgainstBaseline } from "../src/checks/confirmCheck.ts"
+import { confirmAgainstBaseline, toFailingTestLines } from "../src/checks/confirmCheck.ts"
 import type { CheckResult, Project, TestFailure } from "../src/contracts.ts"
 import { formatManifest } from "../src/patches/formatManifest.ts"
 import { maxSystemCallLogBytes } from "../src/sandbox/maxSystemCallLogBytes.ts"
@@ -357,6 +357,36 @@ test("a new test failure the rerun does not repeat passes the Upgrade Check as u
 	assert.equal(confirmed.status, "failed")
 	assert.deepEqual(confirmed.status === "failed" && confirmed.failingTests, [toFailure("broken")])
 	assert.deepEqual(confirmed.unconfirmedTests, [toFailure("flaky")])
+})
+
+test("repair diagnostics name each failing test and mark the Baseline's", () => {
+	// build failed checks from test names
+	const toFailure = (name: string): TestFailure => ({ workspace: ".", file: "app.test.ts", name })
+	const failed = (...names: string[]): CheckResult => ({
+		status: "failed",
+		evidence: [],
+		failingTests: names.map(toFailure),
+	})
+
+	// mark the Baseline's failures
+	assert.equal(
+		toFailingTestLines(failed("existing", "new"), failed("existing")),
+		"Failing test: app.test.ts existing (also fails in the Baseline)\nFailing test: app.test.ts new",
+	)
+
+	// name a workspace test by its path from the repository root
+	const workspaceCheck: CheckResult = {
+		status: "failed",
+		evidence: [],
+		failingTests: [{ workspace: "apps/web", file: "a.test.ts" }],
+	}
+	assert.equal(toFailingTestLines(workspaceCheck, failed()), "Failing test: apps/web/a.test.ts")
+	assert.equal(toFailingTestLines({ status: "passed", evidence: [] }, failed("existing")), "")
+
+	// keep 20 tests of 300 characters each
+	assert.equal(toFailingTestLines(failed("x".repeat(1000)), failed()).length, "Failing test: ".length + 300)
+	const testNames = Array.from({ length: 25 }, (_, index) => `test ${index}`)
+	assert.equal(toFailingTestLines(failed(...testNames), failed()).split("\n").length, 20)
 })
 
 test("an opaque first failure does not confirm a named failure on retry", async () => {

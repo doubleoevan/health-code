@@ -1,3 +1,4 @@
+import { posix } from "node:path"
 import { type CheckResult, type Evidence, InspectionError, type TestFailure } from "../contracts.ts"
 
 const reasonDetails: Readonly<Record<string, string>> = {
@@ -66,16 +67,16 @@ export async function confirmAgainstBaseline(
 		return first
 	}
 
-	// exclude known baseline failures by workspace and identity
+	// exclude the Baseline's failures by workspace and identity
 	const compared = excludeBaselineFailures(first, baseline)
 	if (compared.status === "passed") {
 		return compared
 	}
 
 	// keep only failures the baseline does not have
-	const known = toKnownFailures(baseline)
-	const added = first.failingTests.filter((test) => !known.has(toTestFailureKey(test)))
-	if (baseline.status === "failed" && (!first.failingTests.length || !known.size)) {
+	const baselineFailureKeys = toBaselineFailureKeys(baseline)
+	const added = first.failingTests.filter((test) => !baselineFailureKeys.has(toTestFailureKey(test)))
+	if (baseline.status === "failed" && (!first.failingTests.length || !baselineFailureKeys.size)) {
 		return toUntestedResult("opaque-baseline", first.evidence)
 	}
 
@@ -93,10 +94,10 @@ export async function confirmAgainstBaseline(
 			...toUntestedResult("inspection-deadline", first.evidence),
 			attempts: [toAttempt(first)],
 			unconfirmedTests: added,
-			excluded: first.failingTests.filter((test) => known.has(toTestFailureKey(test))),
+			excluded: first.failingTests.filter((test) => baselineFailureKeys.has(toTestFailureKey(test))),
 		}
 	}
-	return compareAttempts({ first, second, known, added })
+	return compareAttempts({ first, second, baselineFailureKeys, added })
 }
 
 /**
@@ -141,11 +142,11 @@ export async function confirmBaselineTests(
  */
 export function excludeBaselineFailures(check: CheckResult, baseline: CheckResult): CheckResult {
 	// compare only checks whose failures are all identified
-	const known = toKnownFailures(baseline)
+	const baselineFailureKeys = toBaselineFailureKeys(baseline)
 	if (
 		check.status !== "failed" ||
 		!check.failingTests.length ||
-		!check.failingTests.every((test) => known.has(toTestFailureKey(test)))
+		!check.failingTests.every((test) => baselineFailureKeys.has(toTestFailureKey(test)))
 	) {
 		return check
 	}
@@ -155,13 +156,33 @@ export function excludeBaselineFailures(check: CheckResult, baseline: CheckResul
 }
 
 /**
+ * Names each failing test of a check by its path from the repository root and its name, up to 20 tests and 300
+ * characters each, and marks those the Baseline also fails. The test reporter's command output gives only counts.
+ */
+export function toFailingTestLines(check: CheckResult, baseline: CheckResult): string {
+	if (check.status !== "failed") {
+		return ""
+	}
+
+	// label each test with its path from the repository root and mark the Baseline's own failures
+	const baselineFailureKeys = toBaselineFailureKeys(baseline)
+	const toLine = (test: TestFailure): string => {
+		const label = `${posix.join(test.workspace, test.file)} ${test.name ?? ""}`.slice(0, 300).trimEnd()
+		return `Failing test: ${label}${baselineFailureKeys.has(toTestFailureKey(test)) ? " (also fails in the Baseline)" : ""}`
+	}
+
+	// keep the list within 20 tests
+	return check.failingTests.slice(0, 20).map(toLine).join("\n")
+}
+
+/**
  * Accepts a Baseline check that passed or identified each of its failures.
  */
 export function isComparable(baseline: CheckResult): boolean {
 	return baseline.status === "passed" || (baseline.status === "failed" && baseline.failingTests.length > 0)
 }
 
-function toKnownFailures(baseline: CheckResult): Set<string> {
+function toBaselineFailureKeys(baseline: CheckResult): Set<string> {
 	return new Set(baseline.status === "failed" ? baseline.failingTests.map(toTestFailureKey) : [])
 }
 
@@ -169,18 +190,18 @@ type FailedCheck = Extract<CheckResult, { status: "failed" }>
 function compareAttempts({
 	first,
 	second,
-	known,
+	baselineFailureKeys,
 	added,
 }: {
 	first: FailedCheck
 	second: CheckResult
-	known: Set<string>
+	baselineFailureKeys: Set<string>
 	added: TestFailure[]
 }): CheckResult {
 	// combine evidence and distinguish excluded baseline failures
 	const evidence = [...first.evidence, ...second.evidence]
 	const attempts = [first, second].map(toAttempt)
-	const excluded = first.failingTests.filter((test) => known.has(toTestFailureKey(test)))
+	const excluded = first.failingTests.filter((test) => baselineFailureKeys.has(toTestFailureKey(test)))
 	const observed = { attempts, excluded }
 
 	// keep the check untested when the rerun gave no comparable answer
@@ -205,7 +226,7 @@ function compareAttempts({
 	// pass when the rerun passed or named failures that repeat none of the new ones, keeping each failure seen once as unconfirmed
 	const isNamedRerun = second.status === "passed" || secondFailures.length > 0
 	if (added.length && isNamedRerun) {
-		const seenOnce = [...added, ...secondFailures.filter((test) => !known.has(toTestFailureKey(test)))]
+		const seenOnce = [...added, ...secondFailures.filter((test) => !baselineFailureKeys.has(toTestFailureKey(test)))]
 		const unconfirmedTests = [...new Map(seenOnce.map((test) => [toTestFailureKey(test), test])).values()]
 		return { status: "passed", evidence, ...observed, unconfirmedTests }
 	}
