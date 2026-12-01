@@ -79,7 +79,7 @@ jobs:
           path: health-code-report
 ```
 
-To answer Renovate and Dependabot pull requests on their own, add the [dependency pull request workflow](apps/cli/README.md#dependency-pull-requests). The health inspector then tries the upgrade behind each major, and behind any single upgrade whose CI goes red. Health Code runs it on its own Dependabot pull requests through [`.github/workflows/health-code.yml`](.github/workflows/health-code.yml).
+Add the [dependency pull request workflow](apps/cli/README.md#dependency-pull-requests) and the health inspector answers Renovate and Dependabot pull requests on its own. It tries an upgrade in two cases: a major upgrade or any other upgrade whose CI goes red. A minor upgrade below 1.0 counts as a major. A green minor or patch update starts nothing, so you pay only for majors and for updates that broke something. Set `major: false` to pay only when CI goes red. To inspect any dependency pull request yourself, add the `health-code` label. Health Code runs it on its own Dependabot pull requests through [`.github/workflows/health-code.yml`](.github/workflows/health-code.yml).
 
 See the [CI guide](apps/cli/README.md) for dependency pull requests, the weekly schedule, the form, settings, the commit to use for each release and how to verify a download on other CI systems. Version 1.0.0 raised the default time, spend and sandbox limits. [Upgrading to 1.0.0](apps/cli/README.md#upgrading-to-100) lists each old and new default.
 
