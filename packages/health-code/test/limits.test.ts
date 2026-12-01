@@ -284,6 +284,22 @@ test("a timed-out final check settles before its caller can publish", async () =
 	assert.equal(published, false)
 })
 
+test("a credential session's close outlasts the gateway's policy wait yet keeps the cleanup reserve", async () => {
+	const { InspectionContext } = await import("../src/collectEvents.ts")
+	const { builtInLimits } = await import("../src/limitSettings.ts")
+	const context = new InspectionContext({ repositoryUrl: fixtureUrl, sandboxProvider: offline() })
+	assert.ok(context.credentialCloseWindow() > builtInLimits.policyWaitMs)
+	assert.ok(context.credentialCloseWindow() <= builtInLimits.credentialSessionMs)
+
+	// leave the cleanup reserve before the inspection's end
+	const ending = new InspectionContext({
+		repositoryUrl: fixtureUrl,
+		sandboxProvider: offline(),
+		limits: { maxDurationMs: 1000 },
+	})
+	assert.ok(ending.credentialCloseWindow() + ending.cleanupMs <= 1000)
+})
+
 test("later project reads outlive the initial detection deadline", async () => {
 	const { InspectionContext } = await import("../src/collectEvents.ts")
 	const { NodeAdapter } = await import("../src/checks/checkProject.ts")

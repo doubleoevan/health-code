@@ -213,6 +213,17 @@ export class InspectionContext {
 		return remaining > 0 ? Math.min(this.cleanupMs, remaining) : this.cleanupMs
 	}
 
+	/**
+	 * Gives a credential session's close the time its opening gets, while keeping the cleanup reserve, so a gateway at
+	 * its policy wait can still confirm the credential's removal.
+	 */
+	credentialCloseWindow(): number {
+		return Math.max(
+			this.cleanupWindow(),
+			Math.min(builtInLimits.credentialSessionMs, this.end - Date.now() - this.cleanupMs),
+		)
+	}
+
 	// Give the replacement checkout fresh stage deadlines within the original inspection window.
 	restartSetup(): void {
 		this.setupStarted = Date.now()

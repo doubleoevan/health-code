@@ -117,6 +117,11 @@ The Sandbox Provider SHALL offer an optional, provider-neutral capability to att
 - **WHEN** inference ends, a repository check is requested, or the next role uses another host
 - **THEN** the old process and binding lose access, the provider verifies the full replacement policy for the next phase, and no repository process runs during inference access.
 
+#### Scenario: A slow gateway after an agent turn
+
+- **WHEN** the gateway takes up to its policy wait to deny the removed binding after an agent turn
+- **THEN** the removal still completes within the time the session's opening gets, keeping the cleanup reserve before the inspection's end.
+
 #### Scenario: Capability unavailable or cleanup fails
 
 - **WHEN** a provider lacks verified credential attachment, or readback, removal or policy restoration fails

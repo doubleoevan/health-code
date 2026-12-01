@@ -80,7 +80,7 @@ export async function requestAgentTurn({
 			}),
 		)
 	} finally {
-		const cleanup = { timeoutMs: context.cleanupWindow() }
+		const cleanup = { timeoutMs: context.credentialCloseWindow() }
 		await bounded((signal) => session.close({ ...cleanup, signal }), cleanup)
 	}
 }
