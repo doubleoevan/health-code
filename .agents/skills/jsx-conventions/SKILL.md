@@ -10,6 +10,38 @@ description: >
 
 # JSX Conventions
 
+### Component modules
+
+An ordinary feature-component file exports one primary React component whose
+public name matches its filename. Named exports and named defaults are both
+valid. Export types as needed; move public runtime helpers, hooks, constants,
+and additional public components to their own appropriate modules.
+
+When a component needs a locally declared named props type, call it
+`ComponentNameProps`. Consume imported shared props and direct compositions
+without adding redundant aliases. A small inline annotation is fine, and a
+props-free component needs no empty type. Private model types and exported
+shared props or adapter types keep their meaningful names.
+
+Keep module-level constants, small private helpers, private supporting types,
+and private subcomponents together when they support the primary component.
+Rendered subcomponents and component adapters stay at module scope so parent
+rerenders preserve their identities. Ordinary event callbacks and render
+callbacks remain valid inside a component.
+
+Routes, entrypoints, stories, tests/fixtures, generated files, components a
+design system owns, and explicitly designated compound UI primitives are
+excluded. Check whether the project has a design system, such as a
+design-system package, a `DESIGN.md`, or a tokens folder. When it does, follow
+its contracts and keep its exports and filenames. Preserve existing web/mobile
+shared-component relationships. A primitives directory alone is not an
+exception.
+
+When the project has a component convention check, run it on the files you
+change. Unknown wrappers or external component re-exports require review. Do
+not widen what the check enforces or migrate other files as part of a focused
+component edit.
+
 ### Event handler naming
 
 Local callback functions use the `handle` prefix. Props that receive a
@@ -79,3 +111,9 @@ heading for screen readers with `accessibilityRole="header"`.
 
 Mark every logical section of markup with a `{/* section name */}` comment:
 short, lowercase, on the line above the section it describes.
+
+### Collapsible section dividers
+
+A divider sits under a collapsible section only while it is closed, and never under the last one. An open section's
+content flows into the next header with no line. The web and mobile `AccordionSection`
+draw it this way, so a page never adds or removes a section's divider with its own class.
